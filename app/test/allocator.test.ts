@@ -50,7 +50,7 @@ describe('allocation: fewest shipments, then shortest distance', () => {
     for (const l of lines) for (let k = 0; k < 40; k++) cs[Math.floor(rnd() * cs.length)].sellable[l.sku] = 1 + Math.floor(rnd() * 3);
     const r = allocate(lines, cs, 1_000_000, 25);
     expect(r.stoppedBy).toBe('time');
-    expect(r.elapsedMs).toBeLessThan(25 + 15); // checked every 64 steps, so a little over
+    expect(r.elapsedMs).toBeLessThan(25 + 10); // the clock is read every step, so at most one step over
     const p = r.plan!;
     for (const l of lines) expect(p.assignments.filter((a) => a.sku === l.sku).reduce((s, a) => s + a.qty, 0)).toBe(l.qty);
     expect(p.shipments).toBeLessThan(r.greedy!.shipments);

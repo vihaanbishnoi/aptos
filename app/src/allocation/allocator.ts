@@ -5,8 +5,9 @@
  *                            2) smallest total distance of the nodes used,
  *                            3) deterministic tie-break on sorted node ids.
  *
- * Approach: depth-first branch-and-bound, seeded with the greedy plan so the
- * result is never worse than greedy. The search has two budgets: `maxExpansions`
+ * Approach: depth-first branch-and-bound, seeded with the better of two greedy
+ * plans (nearest node per line, and greedy set cover), so the result is never
+ * worse than either. The search has two budgets: `maxExpansions`
  * search nodes and `maxMs` of wall time (the solve runs on the event loop, so its
  * time is bounded, not only its steps). If either runs out we return the best
  * plan found and flag optimal=false.
@@ -72,8 +73,16 @@ export function better(a: Plan, b: Plan | null): boolean {
   return a.nodes.join(',') < b.nodes.join(',');
 }
 
+/** One line per SKU (quantities summed), sorted: a cart may name a SKU twice. */
+export function mergeLines(rawLines: Line[]): Line[] {
+  const merged = new Map<string, number>();
+  for (const l of rawLines) merged.set(l.sku, (merged.get(l.sku) ?? 0) + l.qty);
+  return [...merged].map(([sku, qty]) => ({ sku, qty })).sort((a, b) => cmp(a.sku, b.sku));
+}
+
 /** Baseline: for each line, take from the nearest nodes that have it ("nearest node per line"). */
-export function greedyAllocate(lines: Line[], candidates: Candidate[]): Plan | null {
+export function greedyAllocate(rawLines: Line[], candidates: Candidate[]): Plan | null {
+  const lines = mergeLines(rawLines); // else two lines of one SKU could both count the same units
   const byDist = [...candidates].sort((a, b) => a.distKm - b.distKm || cmp(a.nodeId, b.nodeId));
   const chosen = new Map<string, Candidate>();
   for (const line of lines) {
@@ -91,12 +100,36 @@ export function greedyAllocate(lines: Line[], candidates: Candidate[]): Plan | n
   return planOf([...chosen.values()], lines);
 }
 
+/**
+ * A second seed for the bound (not the baseline): repeatedly take the node that
+ * covers the most outstanding units, nearer first on ties. On big carts it is
+ * often far better than nearest-per-line, so a search cut short by its budget
+ * still returns at least this.
+ */
+function coverGreedy(lines: Line[], candidates: Candidate[]): Plan | null {
+  const rem = new Map(lines.map((l) => [l.sku, l.qty]));
+  let open = lines.reduce((s, l) => s + l.qty, 0);
+  // each node's cart SKUs, listed once: most nodes hold a few of a big cart's SKUs
+  const left = candidates.map((c) => ({ c, has: lines.filter((l) => (c.sellable[l.sku] ?? 0) > 0).map((l) => [l.sku, c.sellable[l.sku]] as const) }));
+  const chosen: Candidate[] = [];
+  while (open > 0) {
+    let bi = -1, bc = 0;
+    for (let i = 0; i < left.length; i++) {
+      let cov = 0;
+      for (const [sku, q] of left[i].has) cov += Math.min(q, rem.get(sku)!);
+      if (cov > bc) { bi = i; bc = cov; }   // candidates are sorted nearest first, so ties keep the nearer
+    }
+    if (bi < 0) return null;
+    const { c, has } = left.splice(bi, 1)[0];
+    chosen.push(c);
+    for (const [sku, q] of has) { const t = Math.min(q, rem.get(sku)!); rem.set(sku, rem.get(sku)! - t); open -= t; }
+  }
+  return planOf(chosen, lines);
+}
+
 export function allocate(rawLines: Line[], candidates: Candidate[], maxExpansions = 20000, maxMs = 25): AllocationResult {
   const t0 = performance.now();
-  // merge duplicate SKUs, sort for determinism
-  const merged = new Map<string, number>();
-  for (const l of rawLines) merged.set(l.sku, (merged.get(l.sku) ?? 0) + l.qty);
-  const lines = [...merged].map(([sku, qty]) => ({ sku, qty })).sort((a, b) => cmp(a.sku, b.sku));
+  const lines = mergeLines(rawLines);
 
   const shortSkus = lines
     .filter((l) => candidates.reduce((s, c) => s + (c.sellable[l.sku] ?? 0), 0) < l.qty)
@@ -113,7 +146,9 @@ export function allocate(rawLines: Line[], candidates: Candidate[], maxExpansion
   const bySku = new Map(lines.map((l) => [l.sku, useful.filter((c) => (c.sellable[l.sku] ?? 0) > 0)]));
 
   const greedy = greedyAllocate(lines, useful);
-  let best: Plan | null = greedy;
+  // the bound starts from the better of the two greedy plans; `greedy` stays the baseline we report against
+  const cover = coverGreedy(lines, useful);
+  let best: Plan | null = cover && better(cover, greedy) ? cover : greedy;
   let expansions = 0;
   let exhausted = false;
   let stoppedBy: AllocationResult['stoppedBy'] = null;
@@ -125,7 +160,8 @@ export function allocate(rawLines: Line[], candidates: Candidate[], maxExpansion
   const dfs = (km: number): void => {
     if (exhausted) return;
     if (++expansions > maxExpansions) { exhausted = true; stoppedBy = 'expansions'; return; }
-    if ((expansions & 63) === 0 && performance.now() - t0 > maxMs) { exhausted = true; stoppedBy = 'time'; return; }
+    // every step: on a big cart one step costs ~0.5 ms, far more than reading the clock
+    if (performance.now() - t0 > maxMs) { exhausted = true; stoppedBy = 'time'; return; }
 
     const open = lines.filter((l) => (remaining.get(l.sku) ?? 0) > 0);
     if (open.length === 0) {

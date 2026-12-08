@@ -107,7 +107,7 @@ export async function releaseLines(tx: Tx, reservationId: string): Promise<void>
 }
 
 /** The "why this node" document stored with each hold. */
-function explainDoc(result: AllocationResult, candidates: Candidate[], attempt: number) {
+export function explainDoc(result: AllocationResult, candidates: Candidate[], attempt: number) {
   const plan = result.plan!;
   const greedy = result.greedy;
   const used = new Set(plan.nodes);
@@ -116,16 +116,28 @@ function explainDoc(result: AllocationResult, candidates: Candidate[], attempt: 
   // a node that would have covered a line if it could use its safety stock
   const blockedBySafety = (c: Candidate) => [...lines].filter(([sku, q]) =>
     (c.sellable[sku] ?? 0) < q && (c.sellable[sku] ?? 0) + (c.safetyHeld?.[sku] ?? 0) >= q).map(([sku]) => sku);
+  // Each reason is a checked fact, not a guess (harness/src/alloc-oracle.ts verifies every one):
+  //  greedy_pick_would_split_shipment  greedy took this node and greedy ships more parcels
+  //  greedy_pick_costs_more_km         greedy took it, same parcels, more km
+  //  safety_stock_reserved_for_stores  it could fill a line only by using safety stock
+  //  no_sellable_stock_for_cart        nothing on it is sellable for this cart
+  //  not_needed_for_min_shipments      the plan is proven optimal without it
+  //  not_used_by_best_plan_found       the search was cut short, so only "not in the best plan found"
+  const greedyWorse = greedy && greedy.shipments > plan.shipments ? 'greedy_pick_would_split_shipment'
+    : greedy && greedy.shipments === plan.shipments && greedy.totalKm > plan.totalKm ? 'greedy_pick_costs_more_km' : null;
   const nearestRejected = [...candidates]
     .filter((c) => !used.has(c.nodeId))
-    .sort((a, b) => a.distKm - b.distKm)
+    .sort((a, b) => a.distKm - b.distKm || (a.nodeId < b.nodeId ? -1 : 1))
     .slice(0, 5)
     .map((c) => {
-      const safety = blockedBySafety(c);
+      const safety = blockedBySafety(c).sort();
+      const useful = [...lines.keys()].some((sku) => (c.sellable[sku] ?? 0) > 0);
+      const reason = greedyWorse && greedy!.nodes.includes(c.nodeId) ? greedyWorse
+        : safety.length ? 'safety_stock_reserved_for_stores'
+        : !useful ? 'no_sellable_stock_for_cart'
+        : result.optimal ? 'not_needed_for_min_shipments' : 'not_used_by_best_plan_found';
       return {
-        node: c.nodeId, km: c.distKm, sellable: c.sellable, safety_held: c.safetyHeld,
-        reason: greedy?.nodes.includes(c.nodeId) ? 'greedy_pick_would_split_shipment'
-          : safety.length ? 'safety_stock_reserved_for_stores' : 'not_needed_for_min_shipments',
+        node: c.nodeId, km: c.distKm, sellable: c.sellable, safety_held: c.safetyHeld, reason,
         ...(safety.length ? { safety_blocked_skus: safety } : {}),
       };
     });
@@ -133,7 +145,12 @@ function explainDoc(result: AllocationResult, candidates: Candidate[], attempt: 
     chosen: plan.nodes.map((n) => {
       const c = candidates.find((x) => x.nodeId === n)!;
       const lines = plan.assignments.filter((a) => a.nodeId === n);
-      return { node: n, km: c.distKm, lines, reason: lines.length > 1 ? 'covers_multiple_lines' : 'only_or_nearest_cover' };
+      // one line: say "nearest" only if no unused, nearer node could have shipped those units
+      const nearer = lines.length === 1 && candidates.some((o) => !used.has(o.nodeId) && o.distKm < c.distKm
+        && (o.sellable[lines[0].sku] ?? 0) >= lines[0].qty);
+      const reason = lines.length > 1 ? 'covers_multiple_lines'   // one assignment per SKU per node
+        : nearer ? 'best_found_within_search_budget' : 'only_or_nearest_cover';
+      return { node: n, km: c.distKm, lines, reason };
     }),
     shipments: plan.shipments,
     total_km: plan.totalKm,

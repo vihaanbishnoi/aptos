@@ -140,6 +140,20 @@ async function run(quiescent: boolean): Promise<Check[]> {
         FROM reservations r JOIN reservation_lines rl ON rl.reservation_id = r.id JOIN nodes n ON n.id = rl.node_id
        GROUP BY r.id`);
     const badExplain: unknown[] = [];
+    // each rejected node's reason must be a fact about the stored plan (see explainDoc in reserve.ts)
+    const reasonTrue = (n: any, p: any) => {
+      const g = p.greedy, inG = g?.nodes.includes(n.node);
+      switch (n.reason) {
+        case 'greedy_pick_would_split_shipment': return inG && g.shipments > p.shipments;
+        case 'greedy_pick_costs_more_km': return inG && g.shipments === p.shipments && g.total_km > p.total_km;
+        case 'safety_stock_reserved_for_stores': return (n.safety_blocked_skus ?? []).length > 0;
+        case 'no_sellable_stock_for_cart': return Object.keys(n.sellable).length === 0
+          || p.chosen.flatMap((c: any) => c.lines).every((l: any) => !(n.sellable[l.sku] > 0));
+        case 'not_needed_for_min_shipments': return p.optimal === true;
+        case 'not_used_by_best_plan_found': return p.optimal === false;
+        default: return false;
+      }
+    };
     for (const r of explained) {
       const p = r.plan, nodes = new Map<string, number>();
       for (const l of r.lines) nodes.set(l.node, dist(l.x, l.y, r.dest_x, r.dest_y));
@@ -151,8 +165,7 @@ async function run(quiescent: boolean): Promise<Check[]> {
       const ok = JSON.stringify(chosen) === JSON.stringify([...nodes.keys()].sort()) && p.shipments === nodes.size
         && Math.abs(p.total_km - km) < 0.01 && chosenUnits === heldUnits && p.beat_greedy === beat
         && (!p.greedy || p.greedy.shipments >= p.shipments)
-        && p.nearest_rejected.every((n: any) => !chosen.includes(n.node)
-          && (n.reason !== 'greedy_pick_would_split_shipment' || p.greedy?.nodes.includes(n.node)));
+        && p.nearest_rejected.every((n: any) => !chosen.includes(n.node) && reasonTrue(n, p));
       if (!ok) badExplain.push(r.id);
     }
     add(`every "why this node" explanation matches the hold placed (${explained.length} holds)`, badExplain.length === 0, ids(badExplain));
