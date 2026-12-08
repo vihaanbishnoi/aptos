@@ -87,6 +87,10 @@ async function run(quiescent: boolean): Promise<Check[]> {
       add('quiescent: no saga left open', open.length === 0, JSON.stringify(open));
     }
 
+    const handed = await q(`SELECT count(*)::int n FROM orders
+      WHERE jsonb_array_length(history) > 1 AND history->0->>'by' <> history->-1->>'by'`);
+    console.log(c.dim(`sagas finished by a different replica than the one that started them: ${handed[0].n}`));
+
     const summary = await q(`SELECT state, count(*)::int n FROM orders GROUP BY 1 ORDER BY 1`);
     const units = await q(`SELECT sum(initial)::int initial, sum(reserved)::int reserved, sum(sold)::int sold, sum(safety)::int safety FROM stock`);
     console.log(c.dim(`orders: ${summary.map((s) => `${s.state}=${s.n}`).join(' ')}`));

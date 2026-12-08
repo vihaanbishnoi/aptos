@@ -107,13 +107,26 @@ async function main() {
   const replayable = calls.filter((x) => x.status > 0);
   const sample = Array.from({ length: Math.min(REPLAY, replayable.length) }, () => replayable[Math.floor(r() * replayable.length)]);
   let same = 0; const diffs: unknown[] = [];
+  // Replays fail over like real clients: a replica may still be down after the chaos kill.
+  const replay = async (x: Call, start: number) => {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const res = await fetch(`${TARGETS[(start + attempt) % TARGETS.length]}${x.route}`, {
+          method: 'POST', headers: { 'content-type': 'application/json', 'idempotency-key': x.key }, body: JSON.stringify(x.body),
+          signal: AbortSignal.timeout(40000),
+        });
+        if (res.status >= 500 && attempt < 15) { await sleep(300 * (attempt + 1)); continue; }
+        return { status: res.status, text: await res.text() };
+      } catch (e) {
+        if (attempt >= 15) throw e;
+        await sleep(300 * (attempt + 1));
+      }
+    }
+  };
   await Promise.all(sample.map(async (x, i) => {
-    const res = await fetch(`${TARGETS[(i + 1) % TARGETS.length]}${x.route}`, {
-      method: 'POST', headers: { 'content-type': 'application/json', 'idempotency-key': x.key }, body: JSON.stringify(x.body),
-    });
-    const text = await res.text();
-    if (res.status === x.status && text === x.text) same++;
-    else diffs.push({ key: x.key, first: [x.status, x.text.slice(0, 120)], replay: [res.status, text.slice(0, 120)] });
+    const res = await replay(x, i + 1);
+    if (res.status === x.status && res.text === x.text) same++;
+    else diffs.push({ key: x.key, first: [x.status, x.text.slice(0, 120)], replay: [res.status, res.text.slice(0, 120)] });
   }));
   const ok = same === sample.length;
   console.log(`  replayed ${sample.length} random keys on the other replica: ${ok ? c.green(`${same} identical ✓`) : c.red(`${sample.length - same} differ ✗`)}`);

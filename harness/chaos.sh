@@ -22,8 +22,12 @@ echo "▶ starting load: $N shoppers across api1 + api2"
 $H src/load.ts --n "$N" --concurrency 250 --replay 500 &
 LOAD=$!
 
-sleep 6
-echo; echo "💥 kill -9 $VICTIM (mid-checkout)"
+# Kill only once checkouts are actually in flight (a fixed sleep can miss a fast run).
+KILL_AT=${KILL_AT:-120}
+until [ "$(docker compose exec -T postgres psql -U app -d inventory -tAc 'SELECT count(*) FROM orders' 2>/dev/null || echo 0)" -ge "$KILL_AT" ]; do sleep 0.2; done
+INFLIGHT=$(docker compose exec -T postgres psql -U app -d inventory -tAc \
+  "SELECT count(*) FROM orders WHERE state IN ('RESERVATION_CONFIRMED','PAYMENT_PENDING','PAYMENT_UNKNOWN','PAID')")
+echo; echo "💥 kill -9 $VICTIM with $INFLIGHT checkouts in flight"
 docker kill -s KILL "$VICTIM" >/dev/null
 sleep 8
 echo "↻ restarting $VICTIM"
