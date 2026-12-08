@@ -79,11 +79,19 @@ request ─confirm reservation─▶ RESERVATION_CONFIRMED ─▶ PAYMENT_PENDIN
 | Cart abandoned | The sweeper on each replica runs every 1 s and releases `HELD` reservations past `expires_at` (DB clock). It uses `SKIP LOCKED`, so the two replicas never double-release. |
 | Payment declined | Release the hold → `PAYMENT_DECLINED`. Stock returns to its exact prior level. |
 | Payment timeout | `PAYMENT_UNKNOWN`. Stock stays held, and the hold is not subject to expiry. The reconciler calls `POST /charges/{orderId}/cancel`. If the provider already charged, it answers `charged` → continue to allocate. Otherwise it records a cancellation for that key and answers `cancelled` → release and fail. A charge that was still in flight can then never land. If the provider cannot be reached, the order stays `PAYMENT_UNKNOWN` and is retried with backoff. The charge itself is idempotent on the order id, so a retry can never double charge. |
-| `kill -9` mid-checkout | The lease (15 s) expires. Any replica's recovery loop claims the order and resumes from its persisted state, re-sending the charge if the state is `PAYMENT_PENDING`. The provider is idempotent on the order id, so this either returns the original result or charges once. |
+| `kill -9` mid-checkout | The replica driving an order renews its 4 s lease every second. A killed replica stops renewing, so the lease lapses within 4 s. Any replica's recovery loop claims the order and resumes from its persisted state, re-sending the charge if the state is `PAYMENT_PENDING`. The provider is idempotent on the order id, so this either returns the original result or charges once. |
 | `kill -9` mid-reservation | The single transaction rolls back. Nothing is leaked. |
 | Replay while the first call is running | Reservations block on the unique index. Checkout polls the stored response, up to 30 s. |
 | Same key, different body | `422 IDEMPOTENCY_KEY_REUSED`. |
+| Payment provider hangs or is unreachable | Every charge call times out after 1.5 s, so those orders go to `PAYMENT_UNKNOWN` with stock still held. The reconciler retries with backoff and settles each one once the provider answers. Tested by freezing the provider for 8 s mid-sale (`VICTIM=payment ./harness/chaos.sh`). |
 | Postgres down | The API returns `503`. Postgres is the single point of failure; this is deliberate (see §8). |
+
+### Lease length
+
+- **The trade-off:** a short lease means a crash is noticed fast, but a slow step (a 1.5 s payment call) could outlive it and let a second replica start the same order.
+- **What we do:** the lease is short (4 s), and the replica driving an order renews it every second, so a live replica never loses an order mid-step. Killed replicas stop renewing.
+- **Measured effect:** checkout p99 during a `kill -9` went from 18.9 s (15 s lease) to about 5.6 s.
+- **Safety does not depend on timing.** Every write is fenced by `lease_owner`, and the charge is idempotent. A replica that loses its lease (a long GC pause, say) cannot change the order; the worst case is a repeated idempotent call.
 
 ## 7. Allocation (H3)
 
@@ -93,6 +101,9 @@ request ─confirm reservation─▶ RESERVATION_CONFIRMED ─▶ PAYMENT_PENDIN
   - Try candidates in order of most remaining lines covered, then nearest.
   - Prune when `nodes_used > best_nodes`, or when equal and `km_so_far >= best_km`.
   - Lower bound: `nodes_used + 1` while any line is uncovered.
+- **Cost does not grow with the catalogue.** The per-cart read is a primary-key index scan on `stock (sku, node_id)`, so it touches only the rows of the cart's SKUs.
+  - With 1,020 nodes × 20,000 SKUs (1M stock rows) it takes 0.4 ms.
+  - End-to-end throughput and latency at 50 shoppers in flight match the 2,000-row catalogue (`harness/scale.sh`).
 - **Cost bound:** at most `ALLOC_MAX_EXPANSIONS` (default 20 000) search nodes. Measured on the seeded network: p99 under 0.1 ms, and the budget was never hit in 4,000 orders. Few nodes stock any given scarce SKU, so the branching factor is small.
   - If the budget runs out, return the best plan found so far, marked `optimal: false`.
   - The search is seeded with the greedy plan, so it is never worse than greedy.

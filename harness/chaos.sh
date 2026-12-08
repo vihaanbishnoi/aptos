@@ -6,6 +6,8 @@
 #   ./chaos.sh                 # full run (waits up to 6 min for quiescence)
 #   SKIP_WAIT=1 ./chaos.sh     # skip the 6 minute wait
 #   VICTIM=api2 ./chaos.sh     # kill the other replica
+#   VICTIM=payment ./chaos.sh  # freeze the payment provider for 8 s instead (a hung provider:
+#                              # every call times out, then must be reconciled)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 VICTIM=${VICTIM:-api1}
@@ -27,11 +29,21 @@ KILL_AT=${KILL_AT:-120}
 until [ "$(docker compose exec -T postgres psql -U app -d inventory -tAc 'SELECT count(*) FROM orders' 2>/dev/null || echo 0)" -ge "$KILL_AT" ]; do sleep 0.2; done
 INFLIGHT=$(docker compose exec -T postgres psql -U app -d inventory -tAc \
   "SELECT count(*) FROM orders WHERE state IN ('RESERVATION_CONFIRMED','PAYMENT_PENDING','PAYMENT_UNKNOWN','PAID')")
-echo; echo "💥 kill -9 $VICTIM with $INFLIGHT checkouts in flight"
-docker kill -s KILL "$VICTIM" >/dev/null
-sleep 8
-echo "↻ restarting $VICTIM"
-docker start "$VICTIM" >/dev/null
+if [ "$VICTIM" = payment ]; then
+  # The mock keeps its ledger in memory, as a real provider never would lose it,
+  # so the provider is frozen rather than killed.
+  echo; echo "🧊 freezing the payment provider with $INFLIGHT checkouts in flight"
+  docker compose pause payment >/dev/null
+  sleep 8
+  echo "↻ unfreezing the payment provider"
+  docker compose unpause payment >/dev/null
+else
+  echo; echo "💥 kill -9 $VICTIM with $INFLIGHT checkouts in flight"
+  docker compose kill -s KILL "$VICTIM" >/dev/null
+  sleep 8
+  echo "↻ restarting $VICTIM"
+  docker compose start "$VICTIM" >/dev/null
+fi
 
 wait $LOAD && LOAD_OK=1 || LOAD_OK=0
 echo; echo "▶ invariants right after the run"

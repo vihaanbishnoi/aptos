@@ -61,6 +61,13 @@ SKIP_WAIT=1 ./harness/chaos.sh     # about 30 seconds, skips the expiry wait
 # 3. Allocation vs the greedy baseline
 docker compose run --rm harness npx tsx src/alloc-bench.ts
 
+# 4. Repeat the chaos run 10 times: kill -9 api1, kill -9 api2, freeze the payment
+#    provider, in rotation; then wait for every hold to expire (about 13 minutes)
+./harness/chaos-repeat.sh
+
+# 5. Same load on 205 nodes x 50 SKUs and on 1,020 nodes x 20,000 SKUs (1M stock rows)
+./harness/scale.sh
+
 # Pieces on their own
 docker compose run --rm harness npx tsx src/load.ts --n 5000
 docker compose run --rm harness npx tsx src/check.ts            # invariants now
@@ -69,16 +76,49 @@ docker compose run --rm harness npx tsx src/check.ts --wait 380 # wait until qui
 
 ### Results on this machine (MacBook, Docker Desktop)
 
+**Ten chaos runs in a row** (`./harness/chaos-repeat.sh`, 5,000 shoppers each, 250 in flight):
+
+| Run | What failed | Checkouts in flight | Finished by the other replica | Client retries | Replays identical | Checkout p99 | Invariants |
+|---|---|---|---|---|---|---|---|
+| 1 | kill -9 api1 | 116 | 76 | 2,429 | 500 / 500 | 11.4 s | all hold |
+| 2 | kill -9 api2 | 134 | 35 | 2,360 | 500 / 500 | 5.7 s | all hold |
+| 3 | payment provider frozen 8 s | 118 | 63 | 0 | 500 / 500 | 3.1 s | all hold |
+| 4 | kill -9 api1 | 88 | 41 | 2,231 | 500 / 500 | 6.5 s | all hold |
+| 5 | kill -9 api2 | 96 | 5 | 2,250 | 500 / 500 | 2.9 s | all hold |
+| 6 | payment provider frozen 8 s | 93 | 67 | 0 | 500 / 500 | 5.5 s | all hold |
+| 7 | kill -9 api1 | 92 | 58 | 2,389 | 500 / 500 | 7.8 s | all hold |
+| 8 | kill -9 api2 | 106 | 7 | 2,290 | 500 / 500 | 2.7 s | all hold |
+| 9 | payment provider frozen 8 s | 137 | 33 | 0 | 500 / 500 | 3.0 s | all hold |
+| 10 | kill -9 api1 | 76 | 50 | 2,216 | 500 / 500 | 6.7 s | all hold |
+
+- **"All hold" means every check in `harness/check.ts` passed**, recomputed from the ledgers and the payment provider:
+  - `sold + reserved + available = initial` on all 10,250 (sku, node) rows,
+  - no node below safety stock,
+  - every charge matches a confirmed order and every confirmed order was charged exactly once.
+- **After run 10, with no API calls, reserved stock returned to 0** and no saga was left open.
+- **Checkout p99 during a kill** was 18.9 s with the original 15 s lease. It is now 2.7–11.4 s (median 5.6 s) with a 4 s lease renewed every second. The rest of the p99 is clients backing off before retrying on the other replica.
+
+**Same load at retailer scale** (`./harness/scale.sh`, 3,000 shoppers, payment timeouts off). Only the size of the network and catalogue changes:
+
+| | 205 nodes × 50 SKUs (2k stock rows) | 1,020 nodes × 20,000 SKUs (1M stock rows) |
+|---|---|---|
+| 50 shoppers in flight | 520 req/s · p50 106 ms · p95 357 ms | 511 req/s · p50 113 ms · p95 241 ms |
+| 250 shoppers in flight | 717 req/s · p50 523 ms · p95 1.07 s | 473 req/s · p50 744 ms · p95 1.44 s |
+| Per-cart stock read | | 0.4 ms (primary-key index scan) |
+
+- **The large catalogue does not slow the engine down.** It also completed about 60% more real checkouts, because nothing sold out.
+- **At 250 in flight both sizes queue** on this laptop's 60 database connections. That is the point to add replicas, which share nothing.
+
+**Other checks:**
+
 | Check | Result |
 |---|---|
-| 5,000 shoppers, 250 in flight, `kill -9 api1` with 130 checkouts in flight | All invariants hold. `sold + reserved + available = initial` on all 10,250 (sku, node) rows. No node below safety stock. Charged money = confirmed order value (363 orders). 57 checkouts started on the killed replica were finished by the other one; clients retried 2,359 times with the same keys. |
-| Replay of 500 random idempotency keys on the other replica | 500 / 500 byte-identical responses, no new orders |
-| After the hold TTL with no API calls | Reserved stock 127 → 0 within 286 s, no saga left open |
 | Last-unit race on two replicas | Exactly one `201`, the other `409 OUT_OF_STOCK` |
 | Split-shipment rate, realistic carts (2,000) | Greedy **92.2%** → branch-and-bound **40.8%**, avg shipments 2.61 → 1.42 |
 | Split-shipment rate, trap set (2,000) | Greedy **87.5%** → branch-and-bound **0.0%** |
-| Same chaos run, live sale under scarcity | 458 parcels instead of 527 for nearest-node shipping (13% fewer, about $552 at $8 a parcel). That costs 1,551 km more in total, because the engine minimises parcels first |
+| Live sale under scarcity | 458 parcels instead of 527 for nearest-node shipping (13% fewer, about $552 at $8 a parcel). It costs 1,551 km more in total, because the engine minimises parcels first |
 | Allocation solve time | p99 < 0.1 ms; search budget never hit |
+| CI on every push | Type checks, 26 tests against Postgres, dashboard build, and a kill -9 chaos run on GitHub's runners |
 
 ## API
 
