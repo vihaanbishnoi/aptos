@@ -52,7 +52,7 @@ export async function reserve(
   let last: AllocationResult | null = null;
   for (let attempt = 1; attempt <= config.reserveMaxAttempts; attempt++) {
     const candidates = await loadCandidates(tx, skus, dest);
-    const result = allocate(lines, candidates, config.allocMaxExpansions);
+    const result = allocate(lines, candidates, config.allocMaxExpansions, config.allocMaxMs);
     last = result;
     if (!result.feasible || !result.plan) {
       return { ok: false, code: 'OUT_OF_STOCK', detail: { short_skus: result.shortSkus } };
@@ -126,6 +126,8 @@ function explainDoc(result: AllocationResult, candidates: Candidate[], attempt: 
     beat_greedy: greedy ? greedy.shipments > plan.shipments || (greedy.shipments === plan.shipments && greedy.totalKm > plan.totalKm) : false,
     optimal: result.optimal,
     search_expansions: result.expansions,
+    search_stopped_by: result.stoppedBy,
+    search_ms: Math.round(result.elapsedMs * 100) / 100,
     candidates_considered: candidates.length,
     replans: attempt - 1,
     nearest_rejected: nearestRejected,

@@ -6,8 +6,10 @@
  *                            3) deterministic tie-break on sorted node ids.
  *
  * Approach: depth-first branch-and-bound, seeded with the greedy plan so the
- * result is never worse than greedy. Search is bounded by `maxExpansions`; if
- * the budget runs out we return the best plan found and flag optimal=false.
+ * result is never worse than greedy. The search has two budgets: `maxExpansions`
+ * search nodes and `maxMs` of wall time (the solve runs on the event loop, so its
+ * time is bounded, not only its steps). If either runs out we return the best
+ * plan found and flag optimal=false.
  *
  * Once a node is chosen it is filled as much as possible: cost is per node,
  * not per unit, so taking more from an already-chosen node never hurts.
@@ -33,6 +35,9 @@ export interface AllocationResult {
   greedy: Plan | null;
   optimal: boolean;
   expansions: number;
+  /** which budget stopped the search, if any */
+  stoppedBy: 'expansions' | 'time' | null;
+  elapsedMs: number;
   shortSkus: string[];
 }
 
@@ -84,7 +89,8 @@ export function greedyAllocate(lines: Line[], candidates: Candidate[]): Plan | n
   return planOf([...chosen.values()], lines);
 }
 
-export function allocate(rawLines: Line[], candidates: Candidate[], maxExpansions = 20000): AllocationResult {
+export function allocate(rawLines: Line[], candidates: Candidate[], maxExpansions = 20000, maxMs = 25): AllocationResult {
+  const t0 = performance.now();
   // merge duplicate SKUs, sort for determinism
   const merged = new Map<string, number>();
   for (const l of rawLines) merged.set(l.sku, (merged.get(l.sku) ?? 0) + l.qty);
@@ -94,17 +100,21 @@ export function allocate(rawLines: Line[], candidates: Candidate[], maxExpansion
     .filter((l) => candidates.reduce((s, c) => s + (c.sellable[l.sku] ?? 0), 0) < l.qty)
     .map((l) => l.sku);
   if (shortSkus.length) {
-    return { feasible: false, plan: null, greedy: null, optimal: true, expansions: 0, shortSkus };
+    return { feasible: false, plan: null, greedy: null, optimal: true, expansions: 0, stoppedBy: null, elapsedMs: performance.now() - t0, shortSkus };
   }
 
   const useful = candidates
     .filter((c) => lines.some((l) => (c.sellable[l.sku] ?? 0) > 0))
     .sort((a, b) => a.distKm - b.distKm || cmp(a.nodeId, b.nodeId));
 
+  // per-SKU candidate lists, so a search step looks only at the nodes that stock that SKU
+  const bySku = new Map(lines.map((l) => [l.sku, useful.filter((c) => (c.sellable[l.sku] ?? 0) > 0)]));
+
   const greedy = greedyAllocate(lines, useful);
   let best: Plan | null = greedy;
   let expansions = 0;
   let exhausted = false;
+  let stoppedBy: AllocationResult['stoppedBy'] = null;
 
   const remaining = new Map(lines.map((l) => [l.sku, l.qty]));
   const chosen: Candidate[] = [];
@@ -112,7 +122,8 @@ export function allocate(rawLines: Line[], candidates: Candidate[], maxExpansion
 
   const dfs = (km: number): void => {
     if (exhausted) return;
-    if (++expansions > maxExpansions) { exhausted = true; return; }
+    if (++expansions > maxExpansions) { exhausted = true; stoppedBy = 'expansions'; return; }
+    if ((expansions & 63) === 0 && performance.now() - t0 > maxMs) { exhausted = true; stoppedBy = 'time'; return; }
 
     const open = lines.filter((l) => (remaining.get(l.sku) ?? 0) > 0);
     if (open.length === 0) {
@@ -127,11 +138,13 @@ export function allocate(rawLines: Line[], candidates: Candidate[], maxExpansion
     }
 
     // branch on the open line with the fewest candidate nodes (most constrained)
-    let pivot = open[0], pivotCands: Candidate[] = [];
+    let pivotCands: Candidate[] = [];
     let fewest = Infinity;
     for (const l of open) {
-      const cs = useful.filter((c) => !chosenIds.has(c.nodeId) && (c.sellable[l.sku] ?? 0) > 0);
-      if (cs.length < fewest) { fewest = cs.length; pivot = l; pivotCands = cs; }
+      const all = bySku.get(l.sku)!;
+      if (all.length - chosen.length >= fewest) continue; // cannot beat the current pivot
+      const cs = all.filter((c) => !chosenIds.has(c.nodeId));
+      if (cs.length < fewest) { fewest = cs.length; pivotCands = cs; }
     }
     if (pivotCands.length === 0) return;
 
@@ -158,11 +171,10 @@ export function allocate(rawLines: Line[], candidates: Candidate[], maxExpansion
       for (const [sku, t] of taken) remaining.set(sku, remaining.get(sku)! + t);
       if (exhausted) return;
     }
-    void pivot;
   };
 
   dfs(0);
-  return { feasible: true, plan: best, greedy, optimal: !exhausted, expansions, shortSkus: [] };
+  return { feasible: true, plan: best, greedy, optimal: !exhausted, expansions, stoppedBy, elapsedMs: performance.now() - t0, shortSkus: [] };
 }
 
 export function distanceKm(a: { x: number; y: number }, b: { x: number; y: number }): number {

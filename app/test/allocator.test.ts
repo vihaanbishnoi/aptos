@@ -43,6 +43,19 @@ describe('allocation: fewest shipments, then shortest distance', () => {
     expect(r.plan!.shipments).toBeLessThanOrEqual(r.greedy!.shipments);
   });
 
+  it('a 50-line cart over 1,020 nodes stops at the time budget with a valid plan', () => {
+    let seed = 7; const rnd = () => ((seed = (seed * 1103515245 + 12345) % 2 ** 31) / 2 ** 31);
+    const cs = Array.from({ length: 1020 }, (_, i) => cand(`N${i}`, Math.round(rnd() * 1000), {}));
+    const lines: Line[] = Array.from({ length: 50 }, (_, i) => ({ sku: `S${i}`, qty: 1 }));
+    for (const l of lines) for (let k = 0; k < 40; k++) cs[Math.floor(rnd() * cs.length)].sellable[l.sku] = 1 + Math.floor(rnd() * 3);
+    const r = allocate(lines, cs, 1_000_000, 25);
+    expect(r.stoppedBy).toBe('time');
+    expect(r.elapsedMs).toBeLessThan(25 + 15); // checked every 64 steps, so a little over
+    const p = r.plan!;
+    for (const l of lines) expect(p.assignments.filter((a) => a.sku === l.sku).reduce((s, a) => s + a.qty, 0)).toBe(l.qty);
+    expect(p.shipments).toBeLessThan(r.greedy!.shipments);
+  });
+
   it('is deterministic: same input, same plan, 500 times', () => {
     const lines: Line[] = [{ sku: 'A', qty: 2 }, { sku: 'B', qty: 1 }];
     const cs = [cand('P', 10, { A: 1, B: 1 }), cand('Q', 10, { A: 1, B: 1 }), cand('R', 10, { A: 2 })];
@@ -78,7 +91,7 @@ describe('allocation properties (vs exhaustive oracle)', () => {
     fc.assert(fc.property(instance, ({ lines, nodes }) => {
       const cs = nodes.map((n, i) => cand(`N${i}`, n.distKm,
         Object.fromEntries(Object.entries(n.stock).filter(([, v]) => v > 0))));
-      const r = allocate(lines, cs);
+      const r = allocate(lines, cs, 20000, Infinity); // no time budget: the oracle checks optimality
       const oracle = bruteForce(lines, cs);
       if (!oracle) { expect(r.feasible).toBe(false); return; }
       expect(r.feasible).toBe(true);

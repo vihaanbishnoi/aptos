@@ -4,10 +4,12 @@
  *
  *   tsx src/alloc-bench.ts [--orders 2000] [--seed 42]
  *
- * Two sets:
+ * Three sets:
  *  - realistic: random 2-4 line carts, random destinations, the seeded stock
  *  - traps:     carts built so the nearest node per line splits the shipment
  *               (the shape of the worked "fewest shipments" example)
+ *  - large:     20-50 line carts (the API's maximum is 50), to show the search
+ *               stops at its time budget and still beats greedy
  * It also verifies every plan independently (exact quantities, within stock).
  */
 import { allocate, greedyAllocate, distanceKm, type Candidate, type Line, type Plan } from '../../app/src/allocation/allocator.js';
@@ -52,10 +54,10 @@ function trapCart(): { lines: Line[]; dest: { x: number; y: number } } | null {
   return { lines, dest };
 }
 
-function runSet(name: string, make: () => { lines: Line[]; dest: { x: number; y: number } } | null) {
+function runSet(name: string, make: () => { lines: Line[]; dest: { x: number; y: number } } | null, orders = ORDERS) {
   let n = 0, gSplit = 0, bSplit = 0, gShip = 0, bShip = 0, gKm = 0, bKm = 0, nonOptimal = 0, beat = 0;
   const times: number[] = [];
-  while (n < ORDERS) {
+  while (n < orders) {
     const o = make(); if (!o) continue;
     const cs = candidates(o.dest);
     const t0 = performance.now();
@@ -77,7 +79,7 @@ function runSet(name: string, make: () => { lines: Line[]; dest: { x: number; y:
   console.log(`  ${'split-shipment rate'.padEnd(22)}${pct(gSplit).padEnd(20)}${c.green(pct(bSplit))}`);
   console.log(`  ${'avg shipments/order'.padEnd(22)}${(gShip / n).toFixed(3).padEnd(20)}${(bShip / n).toFixed(3)}`);
   console.log(`  ${'avg km (nodes used)'.padEnd(22)}${(gKm / n).toFixed(0).padEnd(20)}${(bKm / n).toFixed(0)}`);
-  console.log(`  orders where B&B saved a shipment: ${beat} · search budget hit: ${nonOptimal} · solve p50 ${percentile(times, 50).toFixed(2)} ms, p99 ${percentile(times, 99).toFixed(2)} ms`);
+  console.log(`  orders where B&B saved a shipment: ${beat} · search budget hit: ${nonOptimal} · solve p50 ${percentile(times, 50).toFixed(2)} ms, p99 ${percentile(times, 99).toFixed(2)} ms, max ${Math.max(...times).toFixed(2)} ms`);
   return { gSplit: gSplit / n, bSplit: bSplit / n };
 }
 
@@ -88,6 +90,11 @@ const realistic = runSet('Realistic carts', () => {
   return { lines: [...lines].map(([sku, qty]) => ({ sku, qty })), dest: { x: Math.round(r() * 1000), y: Math.round(r() * 1000) } };
 });
 const traps = runSet('Split-shipment trap set', trapCart);
+runSet('Large carts, 20-50 lines', () => {
+  const k = 20 + Math.floor(r() * 31), lines = new Map<string, number>();
+  while (lines.size < k) lines.set(pickSku(), 1);
+  return { lines: [...lines].map(([sku, qty]) => ({ sku, qty })), dest: { x: Math.round(r() * 1000), y: Math.round(r() * 1000) } };
+}, Math.max(50, Math.round(ORDERS / 10)));
 
 const ok = realistic.bSplit < realistic.gSplit && traps.bSplit < traps.gSplit;
 console.log(`\n${ok ? c.green('✓ B&B split-shipment rate is strictly below the greedy baseline on both sets') : c.red('✗ not strictly better than greedy')}`);

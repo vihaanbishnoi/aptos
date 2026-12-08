@@ -19,6 +19,8 @@ export const config = {
   sweepIntervalMs: num('SWEEP_INTERVAL_MS', 1000),
   recoveryIntervalMs: num('RECOVERY_INTERVAL_MS', 1000),
   allocMaxExpansions: num('ALLOC_MAX_EXPANSIONS', 20000),
+  /** wall-time budget for one allocation search (it runs on the event loop) */
+  allocMaxMs: num('ALLOC_MAX_MS', 25),
   reserveMaxAttempts: num('RESERVE_MAX_ATTEMPTS', 4),
   idemWaitMs: num('IDEM_WAIT_MS', 30000),
   /** assumed cost of one parcel, used only to put a price on parcels saved */
