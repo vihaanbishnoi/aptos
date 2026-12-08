@@ -17,7 +17,7 @@ SKIP_WAIT=1 ./harness/chaos.sh
 To see it hold ten times in a row, with the payment provider frozen in every third run: `./harness/chaos-repeat.sh`.
 
 **Watch the dashboard while it runs:**
-- 5,000 shoppers hit both replicas.
+- 5,000 checkouts hit both replicas (plus 500 carts that are reserved and abandoned).
 - When 120 orders exist, `api1` is killed with `kill -9`. Its badge in the top bar turns red, then green again when it restarts.
 
 **The script then prints:**
@@ -56,13 +56,15 @@ To see it hold ten times in a row, with the payment provider frozen in every thi
 docker compose run --rm tests
 ```
 
-There are 26 tests:
+There are 36 tests:
 - Concurrent holds across two connection pools (two "replicas").
 - The last-unit race.
 - Declined, unknown-then-charged and unknown-then-not-charged payments.
-- Idempotent replays.
+- Idempotent replays, including through HTTP on the other replica with the JSON keys in another order.
 - Crash recovery after payment, and after a charge was sent but before its result was saved.
-- Lease fencing, and lease renewal (a slow payment is never taken over while its replica is alive).
-- A property test of the allocator against an exhaustive search.
+- Lease fencing per claim (a stalled driver loses even to its own replica's recovery loop), and lease renewal (a slow payment is never taken over while its replica is alive).
+- A property test of the allocator against an exhaustive search, and a 50-line cart that stops at the 25 ms time budget.
+- Input mistakes come back as `400`/`404`/`422`, never as a retryable `503`.
+- The worked safety-stock example, including the "why this node" answer.
 
 To understand *why* it is built this way, read [`DESIGN.md`](DESIGN.md).

@@ -1,6 +1,6 @@
 # P1 — Omnichannel inventory reservation & allocation
 
-[![CI](https://github.com/vihaanbishnoi/aptos/actions/workflows/ci.yml/badge.svg)](https://github.com/vihaanbishnoi/aptos/actions/workflows/ci.yml) Every push runs the type checks, the 26 tests against Postgres, and the kill -9 chaos run.
+[![CI](https://github.com/vihaanbishnoi/aptos/actions/workflows/ci.yml/badge.svg)](https://github.com/vihaanbishnoi/aptos/actions/workflows/ci.yml) Every push runs the type checks, the 36 tests against Postgres, and the kill -9 chaos run.
 
 This is a reservation, checkout and allocation engine for a flash sale on scarce stock. It runs as two replicas behind a load balancer. All coordination between them goes through Postgres: row-level guarded updates, unique keys and leases.
 
@@ -50,7 +50,7 @@ Open it while `chaos.sh` runs to watch the engine work. Use **Place a test order
 ## Prove it works
 
 ```bash
-# 1. Hard-core test suite (concurrency, money, ordering, crash recovery, savings): 26 tests
+# 1. Hard-core test suite (concurrency, money, ordering, crash recovery, HTTP, savings): 36 tests
 docker compose run --rm tests
 
 # 2. Definition-of-done run: 5,000 checkouts on both replicas, kill -9 api1 mid-run,
@@ -149,18 +149,19 @@ The body is either `{ "reservation_id": "…" }` or `{ "lines": [...], "destinat
 | `409` | — | Out of stock, or the reservation is no longer held |
 | `410` | — | Reservation expired |
 | `404` | — | Reservation not found |
-| `503` | — | First call still in progress: retry with the same key |
+| `400` | — | Bad request (for example a `reservation_id` that is not a uuid, or both `reservation_id` and `lines`): do not retry |
+| `503` | — | First call still in progress, or a transient failure: retry with the same key (`Retry-After`) |
 
 ### Reads
 
 | Endpoint | Returns |
 |---|---|
 | `GET /orders/{id}` | State, allocations, saga history (which replica did each step) |
-| `GET /orders/{id}/allocation` | Why these nodes: chosen nodes and their lines, the greedy plan it beat, nearest rejected nodes, whether proven optimal, search steps |
+| `GET /orders/{id}/allocation` | Why these nodes: chosen nodes and their lines, the greedy plan it beat, the nearest rejected nodes and why (greedy's split, not needed, or units held back as safety stock), whether proven optimal, search steps and time |
 | `GET /inventory?sku=` | Stock per node |
 | `GET /inventory/summary` | Stock per SKU |
 | `GET /inventory/nodes` | Stock per node |
-| `GET /stats` | Order and stock counters |
+| `GET /stats` | Order and stock counters, and the `PAYMENT_UNKNOWN` backlog (count and oldest age) |
 | `GET /stats/savings` | Parcels, km and estimated shipping cost saved against nearest-node shipping, over confirmed orders (parcel cost from `PARCEL_COST_MINOR`, default $8) |
 | `GET /invariants` | In-app check of the stock equation |
 | `GET /health` | Liveness |
@@ -171,11 +172,12 @@ The body is either `{ "reservation_id": "…" }` or `{ "lines": [...], "destinat
 app/                  the engine (TypeScript, Fastify, node-postgres)
   src/allocation/     branch-and-bound allocator + greedy baseline (pure, no I/O)
   src/inventory/      plan from snapshot → guarded row updates → re-plan on lost race
-  src/checkout/       persisted saga, lease fencing, compensation
+  src/app.ts          HTTP app: routes + error mapping (built without listening, for tests)
+  src/checkout/       persisted saga, per-claim lease fencing, compensation
   src/payment/        provider client: charge (idempotent on order id), reconcile (cancel-or-confirm)
   src/workers.ts      expiry sweeper + saga recovery/reconciler (run on every replica)
   src/idempotency.ts  key claim in the same transaction as the work
-  test/               hard-core tests against a real Postgres
+  test/               hard-core tests against a real Postgres (engine, allocator, HTTP, savings)
 harness/              everything the rules ask to keep apart from the app
   src/seed.ts         data generator (deterministic)
   src/mock-payment.ts mock provider: 15% decline, 5% timeout with an unknown result
@@ -201,15 +203,20 @@ cd app && npm i && npm test && npm run dev
 - **A `202 PAYMENT_UNKNOWN` replay returns the original `202`,** by the idempotency contract. Callers learn the final outcome from `GET /orders/{id}`.
 - **Plans are fixed at reserve time.** The node plan is chosen when the hold is taken and is not re-optimised at checkout. This is a trade-off for "money is never taken for stock we cannot ship" (see the design doc §4).
 - **Reconciliation relies on the provider's cancel-by-key** (tombstone) to fence late charges. A provider without such an API would need a refund path, which is not built.
-- **Hot rows.** A very hot SKU stocked at only one node becomes one hot row. Stock is split by node (205 rows per SKU), which spreads ordinary flash-sale load, but there is no further sharding.
+- **Reconcile cancels on its first try** (about 1 s after the timeout). A charge that was only slow is cancelled and the sale is lost; the engine trades that for a fast, definite answer that frees the stock.
+- **`PAYMENT_UNKNOWN` has no automatic deadline.** If the provider stays unreachable, the stock stays held (releasing it without an answer could sell units that were paid for). The backlog is in `GET /stats` and each replica logs a warning once the oldest is more than 120 s old.
+- **Hot rows.** A SKU's stock sits only at the nodes that hold it: 8.5 nodes on average in the seed, 2 at least. A SKU stocked at one node is one hot row, and there is no sharding of it.
+- **Very large carts are not always solved optimally.** The search stops after 25 ms with its best plan (`optimal: false` in the explanation), and that plan can depend on machine speed. Carts of up to 50 lines on the seeded network solve in about 1 ms, well inside the budget.
+- **Idempotency keys are kept forever.** A real deployment would expire them after a retention window (for example 24 h).
 - **Distance is straight-line km on a grid,** not road distance or carrier cost.
 - **No auth, tax or multi-currency.**
 
 ## With another week
 
-1. **Hot-SKU sharding:** split a hot `(sku, node)` row into N sub-counters with a rebalancer, and measure throughput against the current design under a single-SKU flash sale.
-2. **Re-optimise at checkout:** move the hold to a better plan inside the same transaction when one exists.
-3. **Outbox for order events:** emit `OrderConfirmed` through a transactional outbox, so warehouses learn about allocations exactly once.
-4. **Postgres high availability:** a synchronous replica, and a chaos test that fails over the primary mid-run.
-5. **Carrier-cost objective:** replace km with a carrier rate table and SLA, keeping the same branch-and-bound.
-6. **Metrics:** Prometheus metrics (saga state durations, reconcile attempts, re-plan rate) and alerts on `PAYMENT_UNKNOWN` age.
+1. **Query before cancel:** on a timeout, first ask the provider for the charge's status and give a slow charge a short grace period, then cancel; this keeps sales that were only slow.
+2. **Hot-SKU sharding:** split a hot `(sku, node)` row into N sub-counters with a rebalancer, and measure throughput against the current design under a single-SKU flash sale.
+3. **Re-optimise at checkout:** move the hold to a better plan inside the same transaction when one exists.
+4. **Outbox for order events:** emit `OrderConfirmed` through a transactional outbox, so warehouses learn about allocations exactly once.
+5. **Postgres high availability:** a synchronous replica, and a chaos test that fails over the primary mid-run.
+6. **Carrier-cost objective:** replace km with a carrier rate table and SLA, keeping the same branch-and-bound.
+7. **Metrics:** Prometheus metrics (saga state durations, reconcile attempts, re-plan rate), with the `PAYMENT_UNKNOWN` age warning wired to an alert.
