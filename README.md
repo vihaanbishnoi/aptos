@@ -33,6 +33,7 @@ Open it while `chaos.sh` runs to watch the engine work. Use **Place a test order
 
 - **Overview:**
   - Confirmed orders, revenue, units sold and shipments per order.
+  - Shipping saved this sale: parcels and estimated cost saved against nearest-node shipping (`GET /stats/savings`).
   - The stock-integrity check (`GET /invariants`, recomputed every 3 s).
   - A map of the latest allocation: the customer, the nodes chosen, and any extra node greedy would have used.
   - The unit equation `sold + held + available = initial`.
@@ -72,6 +73,7 @@ docker compose run --rm harness npx tsx src/check.ts --wait 380 # wait until qui
 | Last-unit race on two replicas | Exactly one `201`, the other `409 OUT_OF_STOCK` |
 | Split-shipment rate, realistic carts (2,000) | Greedy **92.2%** → branch-and-bound **40.8%**, avg shipments 2.61 → 1.42 |
 | Split-shipment rate, trap set (2,000) | Greedy **87.5%** → branch-and-bound **0.0%** |
+| Same chaos run, live sale under scarcity | 458 parcels instead of 527 for nearest-node shipping (13% fewer, about $552 at $8 a parcel). That costs 1,551 km more in total, because the engine minimises parcels first |
 | Allocation solve time | p99 < 0.1 ms; search budget never hit |
 
 ## API
@@ -115,6 +117,7 @@ The body is either `{ "reservation_id": "…" }` or `{ "lines": [...], "destinat
 | `GET /inventory/summary` | Stock per SKU |
 | `GET /inventory/nodes` | Stock per node |
 | `GET /stats` | Order and stock counters |
+| `GET /stats/savings` | Parcels, km and estimated shipping cost saved against nearest-node shipping, over confirmed orders (parcel cost from `PARCEL_COST_MINOR`, default $8) |
 | `GET /invariants` | In-app check of the stock equation |
 | `GET /health` | Liveness |
 

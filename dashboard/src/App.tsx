@@ -7,7 +7,7 @@ import { Atlas } from './Atlas';
 import { Count, Delta, Donut, EASE, Equaliser, Gauge, Land, MiniBars, MiniRing, Segmented, Sheet, Spark } from './ui';
 import {
   usePoll, money, int, ago, placeOrder, STATE_LABEL,
-  type Node, type NodeStock, type SkuSummary, type OrderRow, type Stats, type Invariants, type Explain, type OrderView,
+  type Node, type NodeStock, type SkuSummary, type OrderRow, type Stats, type Invariants, type Explain, type OrderView, type Savings,
 } from './api';
 
 type View = 'overview' | 'orders' | 'inventory' | 'network';
@@ -174,6 +174,7 @@ function Overview({ stats, skus, recent, inv, nodes, nodeStock, onOpen, onGo }: 
   const revHist = useHistory(revenue, 12);
   const confirmedRecent = recent.filter((o) => o.state === 'CONFIRMED').slice(0, 10).reverse().map((o) => Number(o.shipments));
 
+  const savings = usePoll<Savings>('/api/stats/savings', 2000).data;
   const latest = recent.find((o) => o.state === 'CONFIRMED' && Number(o.shipments) >= 1);
   const [pick, setPick] = useState<string | null>(null);
   const focusId = pick ?? latest?.id ?? null;
@@ -211,6 +212,8 @@ function Overview({ stats, skus, recent, inv, nodes, nodeStock, onOpen, onGo }: 
           <Equaliser values={confirmedRecent.length ? confirmedRecent : [1]} />
         </Tile>
       </section>
+
+      <SavingsBand s={savings} onGo={onGo} />
 
       <Land i={1} className="ocean span4 integrity" label="Stock integrity">
         <header className="card-head"><h2>Stock integrity</h2></header>
@@ -282,6 +285,48 @@ function Overview({ stats, skus, recent, inv, nodes, nodeStock, onOpen, onGo }: 
         </div>
       </Land>
     </div>
+  );
+}
+
+/** What the allocator saved against "nearest node for each line", in parcels, money and km. */
+function SavingsBand({ s, onGo }: { s: Savings | null | undefined; onGo: (v: View) => void }) {
+  const pct = s && s.greedy_parcels ? s.parcels_saved / s.greedy_parcels : 0;
+  const share = s && s.greedy_parcels ? s.parcels / s.greedy_parcels : 1;
+  const per = s ? money(s.parcel_cost_minor) : '$8.00';
+  const km = s?.km_saved ?? 0;
+  return (
+    <Land i={0} className="pane span12 savings" label="Shipping saved">
+      <div className="sv-lead">
+        <h2>Shipping saved this sale</h2>
+        <p className="muted small">
+          Compared with shipping each item from its nearest node, over {int(s?.compared ?? 0)} confirmed orders.
+          {s?.greedy_could_not_fill ? ` ${int(s.greedy_could_not_fill)} more orders could not have shipped at all that way.` : ''}
+          {km < 0 ? ` Fewer parcels can mean a longer trip: ${int(-km)} km more in total, a trade the engine makes on purpose.` : km > 0 ? ` It also drove ${int(km)} km less.` : ''}
+        </p>
+        <button className="link" onClick={() => onGo('network')}>See where orders ship from</button>
+      </div>
+      <div className="sv-figs">
+        <div className="sv-fig">
+          <b><Count value={s?.parcels_saved ?? 0} format={int} /></b>
+          <span>fewer parcels</span>
+          <small>{int(s?.parcels ?? 0)} sent instead of {int(s?.greedy_parcels ?? 0)}, {Math.round(pct * 100)}% fewer</small>
+        </div>
+        <div className="sv-fig accent">
+          <b><Count value={(s?.cost_saved_minor ?? 0) / 100} format={(n) => `$${Math.round(n).toLocaleString('en-US')}`} /></b>
+          <span>saved on shipping</span>
+          <small>Estimate at {per} per parcel</small>
+        </div>
+        <div className="sv-fig">
+          <b><Count value={s?.beat_greedy ?? 0} format={int} /></b>
+          <span>orders shipped smarter</span>
+          <small>of {int(s?.compared ?? 0)}; the rest matched nearest-node already</small>
+        </div>
+      </div>
+      <div className="sv-bars" role="img" aria-label={`Parcels: ${s?.parcels ?? 0} with this engine, ${s?.greedy_parcels ?? 0} with nearest node per item`}>
+        <div className="sv-bar"><span>Nearest node per item</span><i><em className="greedy" /></i><b>{int(s?.greedy_parcels ?? 0)}</b></div>
+        <div className="sv-bar"><span>This engine</span><i><motion.em className="ours" initial={{ scaleX: 0 }} animate={{ scaleX: share }} transition={{ duration: 1.2, ease: EASE }} /></i><b>{int(s?.parcels ?? 0)}</b></div>
+      </div>
+    </Land>
   );
 }
 

@@ -95,6 +95,7 @@ CREATED ─confirm reservation─▶ RESERVATION_CONFIRMED ─▶ PAYMENT_PENDIN
 - **Cost bound:** at most `ALLOC_MAX_EXPANSIONS` (default 20 000) search nodes. Measured on the seeded network: p99 under 0.1 ms, and the budget was never hit in 4,000 orders. Few nodes stock any given scarce SKU, so the branching factor is small.
   - If the budget runs out, return the best plan found so far, marked `optimal: false`.
   - The search is seeded with the greedy plan, so it is never worse than greedy.
+- **Measured in the live system, not only in a benchmark:** both plans are stored on the reservation, so `GET /stats/savings` sums parcels and km saved over confirmed orders. Under flash-sale scarcity the gain is smaller than in the benchmark (13% fewer parcels in the chaos run), because sold-out nodes leave fewer ways to combine lines. It also costs km, which is the trade-off of putting parcels first.
 - **Explanations:** every decision is stored. `GET /orders/{id}/allocation` explains *why this node*: lines covered, distance, the greedy plan it beat, and nodes rejected for safety stock.
 
 ## 8. Deliberately left out (and the remaining risk)

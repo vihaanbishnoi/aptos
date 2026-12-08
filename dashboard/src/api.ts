@@ -11,6 +11,11 @@ export interface Stats {
   shipments: { avg: number | null; split: number; n: number };
   hold_ttl_seconds: number;
 }
+export interface Savings {
+  orders: number; compared: number; greedy_could_not_fill: number; beat_greedy: number;
+  parcels: number; greedy_parcels: number; parcels_saved: number; km_saved: number;
+  parcel_cost_minor: number; cost_saved_minor: number;
+}
 export interface Invariants { ok: boolean; checks: { name: string; ok: boolean }[]; at: string }
 export interface Explain {
   order_id: string; status: string; destination: { x: number; y: number };
