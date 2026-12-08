@@ -67,17 +67,28 @@ export function App() {
   return (
     <MotionConfig reducedMotion="user">
       <div className="app" data-theme={theme}>
-        <div className="mesh" aria-hidden="true"><i /><i /><i /></div>
+        <div className="mesh" aria-hidden="true"><i /><i /><i /><i /><i /></div>
 
         <nav className="dock" aria-label="Sections">
-          {VIEWS.map((v) => (
-            <button key={v.id} className="dock-btn" aria-current={view === v.id ? 'page' : undefined} aria-label={v.label} onClick={() => setView(v.id)}>
-              <v.icon size={18} aria-hidden="true" /><span className="dock-tip">{v.label}</span>
-            </button>
-          ))}
+          <div className="dock-brand">
+            <span className="logo" aria-hidden="true"><Zap size={18} strokeWidth={2.4} /></span>
+            <span><b>Inventory engine</b><small>Flash-sale allocation</small></span>
+          </div>
+          <div className="dock-items">
+            {VIEWS.map((v) => (
+              <button key={v.id} className="dock-btn" aria-current={view === v.id ? 'page' : undefined} onClick={() => setView(v.id)}>
+                <v.icon size={18} aria-hidden="true" /><span className="dock-label">{v.label}</span>
+              </button>
+            ))}
+          </div>
           <span className="dock-sep" aria-hidden="true" />
-          <button className="dock-btn" aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'} onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}>
-            {theme === 'dark' ? <Sun size={18} /> : <Moon size={18} />}<span className="dock-tip">Theme</span>
+          <div className="dock-net" aria-hidden="true">
+            <small>Network</small>
+            <span>5 warehouses</span><span>200 stores</span><span>50 SKUs</span>
+          </div>
+          <button className="dock-btn dock-theme" onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}>
+            {theme === 'dark' ? <Sun size={18} aria-hidden="true" /> : <Moon size={18} aria-hidden="true" />}
+            <span className="dock-label">{theme === 'dark' ? 'Light theme' : 'Dark theme'}</span>
           </button>
         </nav>
 
@@ -87,14 +98,6 @@ export function App() {
               <span className="logo" aria-hidden="true"><Zap size={18} strokeWidth={2.4} /></span>
               <span><b>Inventory engine</b><small>5 warehouses, 200 stores, 50 SKUs</small></span>
             </div>
-            <nav className="tabs" aria-label="Primary">
-              {VIEWS.map((v) => (
-                <button key={v.id} aria-current={view === v.id ? 'page' : undefined} onClick={() => setView(v.id)}>
-                  {view === v.id && <motion.span layoutId="tab-pill" className="tab-pill" transition={{ duration: 0.5, ease: EASE }} />}
-                  <span>{v.label}</span>
-                </button>
-              ))}
-            </nav>
             <div className="status">
               <span className={`chip ${replicasUp === 2 ? '' : 'bad'}`} title="Health of the two API replicas">
                 <Replica up={!!r1.data && !r1.error} name="api1" /><Replica up={!!r2.data && !r2.error} name="api2" />
@@ -195,19 +198,19 @@ function Overview({ stats, skus, recent, inv, nodes, nodeStock, onOpen, onGo }: 
   return (
     <div className="grid12">
       <section className="kpis" aria-label="Key figures">
-        <Tile i={0} tone="sky" label="Confirmed orders" value={confirmed} format={int}
+        <Tile i={0} tone="hero" label="Confirmed orders" value={confirmed} format={int}
           foot={<>{perSec.reduce((a, b) => a + b, 0)} in the last 8 s</>} more="See orders" onMore={() => onGo('orders')}>
           <MiniBars values={perSec} />
         </Tile>
-        <Tile i={1} tone="mint" label="Revenue confirmed" value={revenue / 100} format={(n) => `$${Math.round(n).toLocaleString('en-US')}`}
+        <Tile i={1} tone="plain" label="Revenue confirmed" value={revenue / 100} format={(n) => `$${Math.round(n).toLocaleString('en-US')}`}
           foot={<Delta text={`${int(count('PAYMENT_DECLINED') + count('PAYMENT_FAILED'))} not charged`} down />} more="See orders" onMore={() => onGo('orders')}>
           <Spark values={revHist} />
         </Tile>
-        <Tile i={2} tone="lemon" label="Units sold online" value={sold} format={int}
+        <Tile i={2} tone="plain" label="Units sold online" value={sold} format={int}
           foot={<>{int(sellable)} still sellable</>} more="See inventory" onMore={() => onGo('inventory')}>
           <MiniRing share={sold / onlineUnits} />
         </Tile>
-        <Tile i={3} tone="coral" label="Shipments per order" value={avgShip} format={(n) => n.toFixed(2)}
+        <Tile i={3} tone="plain" label="Shipments per order" value={avgShip} format={(n) => n.toFixed(2)}
           foot={<>{Math.round(splitPct * 100)}% of orders split</>} more="Why these nodes" onMore={() => onGo('network')}>
           <Equaliser values={confirmedRecent.length ? confirmedRecent : [1]} />
         </Tile>
