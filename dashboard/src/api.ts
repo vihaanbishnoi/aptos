@@ -32,7 +32,8 @@ export interface OrderView {
 }
 
 export async function getJson<T>(path: string): Promise<T> {
-  const res = await fetch(path);
+  // a request stuck on a dead replica must not freeze the poller that sent it
+  const res = await fetch(path, { signal: AbortSignal.timeout(5000) });
   if (!res.ok) throw new Error(`${res.status} ${path}`);
   return res.json();
 }
