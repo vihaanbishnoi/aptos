@@ -6,13 +6,15 @@ interface Props {
   stock: NodeStock[];
   explain: Explain | null;
   pulses: { node: string; key: string }[];
+  /** Smaller variant for cards: no axis labels, shorter legend. */
+  compact?: boolean;
 }
 
 const PAD = 40;
 const SIZE = 1000 + PAD * 2;
 
 /** The fulfilment network on its 1000 x 1000 km grid. */
-export function Atlas({ nodes, stock, explain, pulses }: Props) {
+export function Atlas({ nodes, stock, explain, pulses, compact = false }: Props) {
   const [hover, setHover] = useState<string | null>(null);
   const byId = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
   const stockBy = useMemo(() => new Map(stock.map((s) => [s.node_id, s])), [stock]);
@@ -25,7 +27,7 @@ export function Atlas({ nodes, stock, explain, pulses }: Props) {
   const hs = hover ? stockBy.get(hover) : null;
 
   return (
-    <div className="atlas">
+    <div className={`atlas${compact ? ' compact' : ''}`}>
       <svg viewBox={`0 0 ${SIZE} ${SIZE}`} role="img" aria-label="Map of warehouses and stores with live stock">
         <defs>
           <pattern id="grid" width="100" height="100" patternUnits="userSpaceOnUse" x={PAD} y={PAD}>
@@ -33,13 +35,13 @@ export function Atlas({ nodes, stock, explain, pulses }: Props) {
           </pattern>
         </defs>
         <rect x={PAD} y={PAD} width="1000" height="1000" fill="url(#grid)" className="grid-frame" />
-        {[0, 250, 500, 750, 1000].map((k) => (
+        {!compact && [0, 250, 500, 750, 1000].map((k) => (
           <g key={k} className="tick">
             <text x={k + PAD} y={PAD - 12} textAnchor="middle">{k}</text>
             <text x={PAD - 10} y={k + PAD + 4} textAnchor="end">{k}</text>
           </g>
         ))}
-        <text x={SIZE - PAD} y={SIZE - 12} textAnchor="end" className="tick-unit">km</text>
+        {!compact && <text x={SIZE - PAD} y={SIZE - 12} textAnchor="end" className="tick-unit">km</text>}
 
         {/* stores first, warehouses on top */}
         {nodes.filter((n) => n.kind === 'store').map((n) => {
@@ -117,11 +119,12 @@ export function Atlas({ nodes, stock, explain, pulses }: Props) {
       )}
 
       <ul className="legend" aria-label="Map legend">
-        <li><span className="lg-wh" />Warehouse</li>
-        <li><span className="lg-store" />Store, sized by sellable units</li>
-        <li><span className="lg-empty" />Sold out online</li>
-        <li><span className="lg-held" />Units held in carts</li>
+        {!compact && <li><span className="lg-wh" />Warehouse</li>}
+        {!compact && <li><span className="lg-store" />Store, sized by sellable units</li>}
+        {!compact && <li><span className="lg-empty" />Sold out online</li>}
+        {!compact && <li><span className="lg-held" />Units held in carts</li>}
         {explain && <li><span className="lg-chosen" />Ships from</li>}
+        {explain && <li><span className="lg-dest" />Customer</li>}
         {explain && greedyOnly.length > 0 && <li><span className="lg-greedy" />Greedy would also use</li>}
       </ul>
     </div>

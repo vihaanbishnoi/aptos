@@ -54,7 +54,7 @@ export function usePoll<T>(path: string | null, everyMs: number): { data: T | nu
 
 export const money = (minor: number) =>
   `$${(minor / 100).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-export const int = (n: number) => n.toLocaleString('en-US');
+export const int = (n: number) => Math.round(n).toLocaleString('en-US');
 
 export const STATE_LABEL: Record<string, string> = {
   CONFIRMED: 'Confirmed',
