@@ -12,7 +12,7 @@ VICTIM=${VICTIM:-api1}
 N=${N:-5000}
 
 echo "▶ reseeding stock and resetting the payment ledger"
-docker compose -f ../docker-compose.yml run --rm seed >/dev/null
+docker compose -f ../docker-compose.yml run --rm seed npx tsx src/seed.ts --force >/dev/null
 curl -s -XPOST localhost:4000/reset >/dev/null
 
 echo "▶ starting load: $N shoppers across api1 + api2"

@@ -2,10 +2,11 @@
  * Data generator: 5 warehouses + 200 store backrooms on a 1000x1000 km grid,
  * 50 scarce SKUs with ~1,200 units of total stock. Deterministic for a given SEED.
  *
- *   DATABASE_URL=... tsx src/seed.ts [--seed 42] [--units 1200]
+ *   DATABASE_URL=... tsx src/seed.ts [--seed 42] [--units 1200] [--force]
+ * Without --force it only seeds an empty database, so `docker compose up` never wipes data.
  */
 import pg from 'pg';
-import { rng, arg } from './util.js';
+import { rng, arg, flag } from './util.js';
 
 export interface Network {
   nodes: { id: string; name: string; kind: 'warehouse' | 'store'; x: number; y: number }[];
@@ -94,7 +95,14 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const url = process.env.DATABASE_URL ?? 'postgres://app:app@localhost:55432/inventory';
   const net = generate(Number(arg('seed', '42')), Number(arg('units', '1200')));
   for (let i = 0; ; i++) {
-    try { await load(url, net); break; } catch (e: any) {
+    try {
+      if (!flag('force')) {
+        const probe = new pg.Client({ connectionString: url }); await probe.connect();
+        const n = (await probe.query('SELECT count(*)::int n FROM nodes')).rows[0].n; await probe.end();
+        if (n > 0) { console.log(`database already has ${n} nodes; not reseeding (use --force)`); process.exit(0); }
+      }
+      await load(url, net); break;
+    } catch (e: any) {
       if (i > 60) throw e;
       console.log(`waiting for schema (${e.message})`); await new Promise((r) => setTimeout(r, 1000));
     }

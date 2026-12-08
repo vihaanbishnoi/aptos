@@ -125,6 +125,11 @@ export function registerRoutes(app: FastifyInstance, db: Db, pay: PaymentProvide
     return rows;
   });
 
+  app.get('/inventory/nodes', async () => (await db.query(
+    `SELECT s.node_id, sum(s.initial)::int AS initial, sum(s.reserved)::int AS reserved, sum(s.sold)::int AS sold,
+            sum(greatest(s.initial - s.reserved - s.sold - s.safety,0))::int AS sellable, sum(s.safety)::int AS safety
+       FROM stock s GROUP BY s.node_id`)).rows);
+
   app.get('/inventory/summary', async () => (await db.query(
     `SELECT k.sku, k.name, k.price_minor, sum(s.initial)::int AS initial, sum(s.safety)::int AS safety,
             sum(s.reserved)::int AS reserved, sum(s.sold)::int AS sold,
