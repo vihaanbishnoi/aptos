@@ -1,11 +1,13 @@
 /**
- * Load script: N shoppers against BOTH replicas at once.
- *   - 65% reserve on one replica, then check out on the other
- *   - 25% inline checkout (reserve + pay in one call)
- *   - 10% reserve and abandon the cart (exercises expiry)
+ * Load script: N checkouts against BOTH replicas at once.
+ * Every shopper ends with exactly one POST /checkout, so --n 5000 fires 5,000 checkouts:
+ *   - 70% reserve on one replica, then check out on the other. If the hold was
+ *     refused (sold out), the shopper presses "buy now" anyway: an inline checkout.
+ *   - 30% inline checkout (reserve + pay in one call)
+ * On top of that, N/10 extra shoppers reserve and abandon the cart (exercises expiry).
  * Clients behave like real ones: on a connection error / 5xx they retry with the
  * SAME Idempotency-Key (this is what makes kill -9 safe from the client's side).
- * Afterwards it replays a random sample of keys and requires identical responses.
+ * Afterwards it replays a random sample of distinct keys and requires identical responses.
  *
  *   tsx src/load.ts [--n 5000] [--concurrency 250] [--replay 500] [--targets http://localhost:3001,http://localhost:3002]
  */
@@ -65,8 +67,11 @@ async function main() {
     return { lines: [...lines].map(([sku, qty]) => ({ sku, qty })), destination: { x: Math.round(r() * 1000), y: Math.round(r() * 1000) } };
   };
 
-  const plans = Array.from({ length: N }, (_, i) => ({ i, kind: r() < 0.65 ? 'two-step' : r() < 0.72 ? 'inline' : 'abandon', cart: cart() }));
-  console.log(c.bold(`▶ ${N} shoppers, ${CONC} in flight, targets ${TARGETS.join(' + ')}`));
+  const ABANDON = Math.round(N / 10);
+  const plans = Array.from({ length: N + ABANDON }, (_, i) => ({ i, kind: i < N ? (r() < 0.7 ? 'two-step' : 'inline') : 'abandon', cart: cart() }));
+  // shuffle so abandoned carts are spread through the run (seeded, reproducible)
+  for (let i = plans.length - 1; i > 0; i--) { const j = Math.floor(r() * (i + 1)); [plans[i], plans[j]] = [plans[j], plans[i]]; }
+  console.log(c.bold(`▶ ${N} checkouts (+${ABANDON} abandoned carts), ${CONC} shoppers in flight, targets ${TARGETS.join(' + ')}`));
   const t0 = performance.now();
   let next = 0, done = 0;
   const progress = setInterval(() => process.stdout.write(`\r  ${done}/${N} done`), 500);
@@ -79,9 +84,10 @@ async function main() {
         await post('/checkout', `co-${id}`, p.cart);
       } else {
         const res = await post('/reservations', `res-${id}`, p.cart, p.i);
-        if (res.status === 201 && p.kind === 'two-step') {
-          const rid = JSON.parse(res.text).reservation_id;
-          await post('/checkout', `co-${id}`, { reservation_id: rid }, p.i + 1); // other replica
+        if (p.kind === 'two-step') {
+          // other replica; a refused hold still ends in a checkout attempt
+          const body = res.status === 201 ? { reservation_id: JSON.parse(res.text).reservation_id } : p.cart;
+          await post('/checkout', `co-${id}`, body, p.i + 1);
         }
       }
       done++;
@@ -99,13 +105,17 @@ async function main() {
   const co = calls.filter((x) => x.route === '/checkout');
   console.log(`\n\n${c.bold('Results')}  (${secs.toFixed(1)} s, ${(calls.length / secs).toFixed(0)} req/s)`);
   console.log('  /reservations  status counts:', by('/reservations'));
+  console.log(`  checkout calls fired: ${co.length} (target ${N}) · abandoned carts: ${ABANDON}`);
   console.log('  /checkout      status counts:', by('/checkout'), c.dim('201 confirmed · 202 payment unknown · 402 declined/failed · 409 out of stock'));
   console.log(`  checkout latency p50 ${percentile(co.map((x) => x.ms), 50).toFixed(0)} ms · p95 ${percentile(co.map((x) => x.ms), 95).toFixed(0)} ms · p99 ${percentile(co.map((x) => x.ms), 99).toFixed(0)} ms`);
   console.log(`  client retries (same key) after errors: ${calls.reduce((s, x) => s + x.retries, 0)}`);
 
   // --- idempotent replay check
   const replayable = calls.filter((x) => x.status > 0);
-  const sample = Array.from({ length: Math.min(REPLAY, replayable.length) }, () => replayable[Math.floor(r() * replayable.length)]);
+  // distinct keys: a seeded shuffle, then the first REPLAY
+  const pool = [...replayable];
+  for (let i = pool.length - 1; i > 0; i--) { const j = Math.floor(r() * (i + 1)); [pool[i], pool[j]] = [pool[j], pool[i]]; }
+  const sample = pool.slice(0, Math.min(REPLAY, pool.length));
   let same = 0; const diffs: unknown[] = [];
   // Replays fail over like real clients: a replica may still be down after the chaos kill.
   const replay = async (x: Call, start: number) => {
@@ -128,13 +138,13 @@ async function main() {
     if (res.status === x.status && res.text === x.text) same++;
     else diffs.push({ key: x.key, first: [x.status, x.text.slice(0, 120)], replay: [res.status, res.text.slice(0, 120)] });
   }));
-  const ok = same === sample.length;
+  const ok = same === sample.length && co.length === N;
   console.log(`  replayed ${sample.length} random keys on the other replica: ${ok ? c.green(`${same} identical ✓`) : c.red(`${sample.length - same} differ ✗`)}`);
   if (!ok) console.log(diffs.slice(0, 5));
 
   mkdirSync(new URL('../out/', import.meta.url), { recursive: true });
   writeFileSync(new URL(`../out/${RUN}.json`, import.meta.url), JSON.stringify({
-    run: RUN, n: N, seconds: secs, reservations: by('/reservations'), checkout: by('/checkout'),
+    run: RUN, n: N, checkout_calls: co.length, abandoned: ABANDON, seconds: secs, reservations: by('/reservations'), checkout: by('/checkout'),
     replay: { sampled: sample.length, identical: same },
     p95_ms: percentile(co.map((x) => x.ms), 95),
   }, null, 2));

@@ -20,7 +20,7 @@ echo "▶ reseeding stock and resetting the payment ledger"
 $H src/seed.ts --force >/dev/null
 curl -s -XPOST localhost:4000/reset >/dev/null
 
-echo "▶ starting load: $N shoppers across api1 + api2"
+echo "▶ starting load: $N checkouts across api1 + api2"
 $H src/load.ts --n "$N" --concurrency 250 --replay 500 &
 LOAD=$!
 
