@@ -1,0 +1,23 @@
+{
+  "name": "harness",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "payment": "tsx src/mock-payment.ts",
+    "seed": "tsx src/seed.ts",
+    "load": "tsx src/load.ts",
+    "check": "tsx src/check.ts",
+    "bench:alloc": "tsx src/alloc-bench.ts",
+    "bench:hot": "tsx src/hot-sku-bench.ts"
+  },
+  "dependencies": {
+    "pg": "^8.13.1",
+    "tsx": "^4.19.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/pg": "^8.11.10",
+    "typescript": "^5.7.0"
+  }
+}

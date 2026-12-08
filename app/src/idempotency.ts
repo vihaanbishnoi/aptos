@@ -27,7 +27,7 @@ export async function claim(tx: Tx, route: string, key: string, requestHash: str
   const { rows } = await tx.query('SELECT * FROM idempotency WHERE route=$1 AND key=$2', [route, key]);
   const row = rows[0];
   if (row.request_hash !== requestHash) return { kind: 'mismatch' };
-  if (row.state === 'DONE') return { kind: 'replay', response: { statusCode: row.status_code, body: row.body } };
+  if (row.state === 'DONE') return { kind: 'replay', response: { statusCode: row.status_code, body: JSON.parse(row.body) } };
   return { kind: 'in_progress' };
 }
 
@@ -46,7 +46,7 @@ export async function waitForResponse(db: Db, route: string, key: string): Promi
   while (Date.now() < deadline) {
     const { rows } = await db.query(
       `SELECT state, status_code, body FROM idempotency WHERE route=$1 AND key=$2`, [route, key]);
-    if (rows[0]?.state === 'DONE') return { statusCode: rows[0].status_code, body: rows[0].body };
+    if (rows[0]?.state === 'DONE') return { statusCode: rows[0].status_code, body: JSON.parse(rows[0].body) };
     await new Promise((r) => setTimeout(r, delay));
     delay = Math.min(delay * 2, 250);
   }

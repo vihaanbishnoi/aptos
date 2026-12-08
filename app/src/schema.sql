@@ -79,7 +79,7 @@ CREATE TABLE IF NOT EXISTS idempotency (
   request_hash  text NOT NULL,
   state         text NOT NULL CHECK (state IN ('IN_PROGRESS','DONE')),
   status_code   int,
-  body          jsonb,
+  body          text,          -- exact JSON text, so replays are byte-identical
   created_at    timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (route, key)
 );

@@ -1,0 +1,66 @@
+name: aptos-inventory
+
+x-api: &api
+  build: ./app
+  restart: unless-stopped
+  depends_on:
+    postgres: { condition: service_healthy }
+    payment: { condition: service_started }
+  environment: &api-env
+    DATABASE_URL: postgres://app:app@postgres:5432/inventory
+    PAYMENT_URL: http://payment:4000
+    HOLD_TTL_SECONDS: ${HOLD_TTL_SECONDS:-300}
+    PAYMENT_TIMEOUT_MS: 1500
+    LEASE_SECONDS: 15
+    LOG_LEVEL: warn
+  healthcheck:
+    test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/health"]
+    interval: 3s
+    timeout: 2s
+    retries: 20
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: app
+      POSTGRES_DB: inventory
+    command: ["postgres", "-c", "max_connections=200"]
+    ports: ["55432:5432"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app -d inventory"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  payment:
+    build: { context: ., dockerfile: harness/Dockerfile }
+    command: ["npx", "tsx", "src/mock-payment.ts"]
+    ports: ["4000:4000"]
+
+  api1:
+    <<: *api
+    container_name: api1
+    environment: { <<: *api-env, REPLICA_ID: api1 }
+    ports: ["3001:3000"]
+
+  api2:
+    <<: *api
+    container_name: api2
+    environment: { <<: *api-env, REPLICA_ID: api2 }
+    ports: ["3002:3000"]
+
+  seed:
+    build: { context: ., dockerfile: harness/Dockerfile }
+    command: ["npx", "tsx", "src/seed.ts"]
+    environment:
+      DATABASE_URL: postgres://app:app@postgres:5432/inventory
+    depends_on:
+      api1: { condition: service_healthy }
+    restart: "no"
+
+  web:
+    build: { context: ., dockerfile: dashboard/Dockerfile }
+    ports: ["8080:80"]
+    depends_on: [api1, api2]

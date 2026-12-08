@@ -8,7 +8,7 @@
     "start": "node dist/src/server.js",
     "dev": "tsx src/server.ts",
     "test": "vitest run",
-    "test:unit": "vitest run test/allocator.test.ts test/money.test.ts"
+    "test:unit": "vitest run test/allocator.test.ts"
   },
   "dependencies": {
     "fastify": "^5.2.0",
