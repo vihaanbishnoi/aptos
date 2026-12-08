@@ -92,7 +92,7 @@ CREATED ─confirm reservation─▶ RESERVATION_CONFIRMED ─▶ PAYMENT_PENDIN
   - Try candidates in order of most remaining lines covered, then nearest.
   - Prune when `nodes_used > best_nodes`, or when equal and `km_so_far >= best_km`.
   - Lower bound: `nodes_used + 1` while any line is uncovered.
-- **Cost bound:** at most `ALLOC_MAX_EXPANSIONS` (default 20 000) search nodes, about 2 ms for a 5-line cart over 205 nodes.
+- **Cost bound:** at most `ALLOC_MAX_EXPANSIONS` (default 20 000) search nodes. Measured on the seeded network: p99 under 0.1 ms, and the budget was never hit in 4,000 orders. Few nodes stock any given scarce SKU, so the branching factor is small.
   - If the budget runs out, return the best plan found so far, marked `optimal: false`.
   - The search is seeded with the greedy plan, so it is never worse than greedy.
 - **Explanations:** every decision is stored. `GET /orders/{id}/allocation` explains *why this node*: lines covered, distance, the greedy plan it beat, and nodes rejected for safety stock.
