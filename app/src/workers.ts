@@ -35,13 +35,27 @@ export async function sweepExpired(db: Db, batch = 200): Promise<number> {
  * PAYMENT_UNKNOWN waiting for its next reconcile attempt) and resumes them.
  */
 export async function recoverSagas(db: Db, pay: PaymentProvider, owner = config.replicaId, batch = 20): Promise<number> {
+  // every claim gets a fresh token, so a driver from an earlier claim is fenced out
   const { rows } = await db.query(
-    `UPDATE orders SET lease_owner=$1, lease_until = now() + make_interval(secs => $2)
+    `UPDATE orders SET lease_owner=$1, lease_token=gen_random_uuid(), lease_until = now() + make_interval(secs => $2)
       WHERE id IN (SELECT id FROM orders WHERE state = ANY($3) AND lease_until < now()
                     ORDER BY lease_until LIMIT $4 FOR UPDATE SKIP LOCKED)
-      RETURNING id`, [owner, config.leaseSeconds, OPEN_STATES, batch]);
-  await Promise.all(rows.map((r) => drive(db, pay, r.id, owner).catch(() => {})));
+      RETURNING id, lease_token`, [owner, config.leaseSeconds, OPEN_STATES, batch]);
+  await Promise.all(rows.map((r) => drive(db, pay, r.id, { owner, token: r.lease_token }).catch(() => {})));
   return rows.length;
+}
+
+/**
+ * PAYMENT_UNKNOWN has no automatic deadline on purpose: releasing the stock
+ * without a definite answer could sell units that were paid for. Instead the
+ * backlog is measured, and a replica logs a warning (an alert, in production)
+ * when the oldest one passes UNKNOWN_ALERT_SECONDS.
+ */
+export async function unknownBacklog(db: Db): Promise<{ n: number; oldest_s: number }> {
+  const { rows } = await db.query(
+    `SELECT count(*)::int AS n, coalesce(extract(epoch FROM now() - min(updated_at)), 0)::int AS oldest_s
+       FROM orders WHERE state = 'PAYMENT_UNKNOWN'`);
+  return rows[0];
 }
 
 export function startWorkers(db: Db, pay: PaymentProvider, log: (msg: string, extra?: object) => void) {
@@ -61,5 +75,9 @@ export function startWorkers(db: Db, pay: PaymentProvider, log: (msg: string, ex
   };
   loop('expired holds released', config.sweepIntervalMs, () => sweepExpired(db));
   loop('sagas resumed', config.recoveryIntervalMs, () => recoverSagas(db, pay));
+  loop('payment unknown past alert age', 10_000, async () => {
+    const b = await unknownBacklog(db);
+    return b.oldest_s > config.unknownAlertSeconds ? b.n : 0;
+  });
   return () => { stopped = true; };
 }

@@ -25,5 +25,7 @@ export const config = {
   idemWaitMs: num('IDEM_WAIT_MS', 30000),
   /** assumed cost of one parcel, used only to put a price on parcels saved */
   parcelCostMinor: num('PARCEL_COST_MINOR', 800),
+  /** warn when an order has been PAYMENT_UNKNOWN this long: the provider is not answering, and its stock stays held */
+  unknownAlertSeconds: num('UNKNOWN_ALERT_SECONDS', 120),
   workersEnabled: (process.env.WORKERS ?? 'on') !== 'off',
 };

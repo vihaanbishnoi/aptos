@@ -62,6 +62,8 @@ CREATE TABLE IF NOT EXISTS orders (
   created_at     timestamptz NOT NULL DEFAULT now(),
   updated_at     timestamptz NOT NULL DEFAULT now()
 );
+-- fencing token, new on every claim (added after the first release, hence ALTER)
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS lease_token uuid;
 CREATE INDEX IF NOT EXISTS orders_open ON orders (lease_until)
   WHERE state IN ('RESERVATION_CONFIRMED','PAYMENT_PENDING','PAYMENT_UNKNOWN','PAID');
 

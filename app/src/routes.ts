@@ -7,6 +7,7 @@ import { checkout, orderView, type CheckoutBody } from './checkout/saga.js';
 import type { PaymentProvider } from './payment/client.js';
 import { config } from './config.js';
 import { shippingSavings } from './savings.js';
+import { unknownBacklog } from './workers.js';
 
 const send = (reply: FastifyReply, r: StoredResponse) => reply.code(r.statusCode).send(r.body);
 
@@ -164,7 +165,9 @@ export function registerRoutes(app: FastifyInstance, db: Db, pay: PaymentProvide
     const shipments = await db.query(
       `SELECT avg(c)::float AS avg, count(*) FILTER (WHERE c > 1)::int AS split, count(*)::int AS n
          FROM (SELECT count(DISTINCT node_id) c FROM allocations GROUP BY order_id) x`);
+    const unknown = await unknownBacklog(db);
     return { orders: orders.rows, stock: stock.rows[0], holds: holds.rows, per_second: recent.rows,
+      payment_unknown: { ...unknown, alert_after_s: config.unknownAlertSeconds },
       shipments: shipments.rows[0], replica: config.replicaId, hold_ttl_seconds: config.holdTtlSeconds };
   });
 

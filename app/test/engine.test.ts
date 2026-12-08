@@ -4,7 +4,7 @@ import type { Db } from '../src/db.js';
 import { withTx } from '../src/db.js';
 import { reserve } from '../src/inventory/reserve.js';
 import { checkout, drive, renewLease } from '../src/checkout/saga.js';
-import { sweepExpired, recoverSagas } from '../src/workers.js';
+import { sweepExpired, recoverSagas, unknownBacklog } from '../src/workers.js';
 import { config } from '../src/config.js';
 
 let a: Db, b: Db; // two pools = two replicas
@@ -92,6 +92,7 @@ describe('checkout saga', () => {
     const id = (res.body as any).order_id;
     expect(await orderState(a, id)).toBe('PAYMENT_UNKNOWN');
     expect(await stockRow(a, 'A', 'W1')).toMatchObject({ reserved: 2, sold: 0 });
+    expect((await unknownBacklog(a)).n).toBe(1); // measured, so a stuck provider raises an alert
 
     // even if the hold's TTL passes, an order in checkout is never expired by the sweeper
     await a.query(`UPDATE reservations SET expires_at = now() - interval '1 hour'`);
@@ -162,10 +163,11 @@ describe('crash recovery (kill -9 simulated by abandoning a lease)', () => {
     const id = crypto.randomUUID();
     await a.query(`INSERT INTO idempotency (key, route, request_hash, state) VALUES ('dead-key','checkout','h','IN_PROGRESS')`);
     await a.query(
-      `INSERT INTO orders (id, reservation_id, idem_key, state, amount_minor, lease_owner, lease_until)
-       VALUES ($1,$2,'dead-key',$3,2000,'api1-dead', now() + interval '15 seconds')`, [id, r.reservationId, state]);
+      `INSERT INTO orders (id, reservation_id, idem_key, state, amount_minor, lease_owner, lease_token, lease_until)
+       VALUES ($1,$2,'dead-key',$3,2000,'api1-dead',$4, now() + interval '15 seconds')`, [id, r.reservationId, state, deadLease.token]);
     return id;
   }
+  const deadLease = { owner: 'api1-dead', token: crypto.randomUUID() };
 
   it('killed after payment succeeded, before allocation: the other replica finishes it', async () => {
     const id = await orphanAt('PAID');
@@ -237,18 +239,37 @@ describe('crash recovery (kill -9 simulated by abandoning a lease)', () => {
 
     it('only the owner can renew, and only while the order is open', async () => {
       const id = await orphanAt('PAID');
-      expect(await renewLease(a, id, 'api1-dead')).toBe(true);
-      expect(await renewLease(a, id, 'api2')).toBe(false);
+      expect(await renewLease(a, id, deadLease)).toBe(true);
+      expect(await renewLease(a, id, { owner: 'api1-dead', token: crypto.randomUUID() })).toBe(false); // same name, other claim
       await a.query(`UPDATE orders SET state='CONFIRMED'`);
-      expect(await renewLease(a, id, 'api1-dead')).toBe(false);
+      expect(await renewLease(a, id, deadLease)).toBe(false);
     });
   });
 
   it('a replica that lost its lease cannot advance the saga (fencing)', async () => {
     const id = await orphanAt('PAID');
-    await a.query(`UPDATE orders SET lease_owner='api2'`); // api2 took over
-    await drive(a, pay, id, 'api1-dead');                     // zombie api1 wakes up
+    await a.query(`UPDATE orders SET lease_owner='api2', lease_token=gen_random_uuid()`); // api2 took over
+    await drive(a, pay, id, deadLease);                                                  // zombie api1 wakes up
     expect(await orderState(a, id)).toBe('PAID');
     expect(config.leaseSeconds).toBeGreaterThan(0);
+  });
+
+  it('fencing is per claim, not per replica name: a stalled driver loses to its own replica\'s recovery loop', async () => {
+    const id = await orphanAt('PAID');
+    await a.query(`UPDATE orders SET lease_until = now() - interval '1 second'`); // the driver stalled past its lease
+    // api1-dead's recovery loop re-claims the order under the same name, with a new token
+    await a.query(`UPDATE orders SET lease_token=gen_random_uuid(), lease_until = now() + interval '15 seconds'`);
+    await drive(a, pay, id, deadLease); // the stalled driver resumes with its old token
+    expect(await orderState(a, id)).toBe('PAID');
+    expect((await a.query('SELECT count(*)::int n FROM allocations')).rows[0].n).toBe(0);
+  });
+
+  it('parking an unknown payment never touches an order that has moved on', async () => {
+    const id = await orphanAt('PAYMENT_UNKNOWN');
+    pay.reconcileAnswer = 'unknown';
+    await a.query(`UPDATE orders SET lease_until = now() - interval '1 second'`);
+    await recoverSagas(b, pay, 'api2'); // still unknown: parked, lease dropped
+    const { rows } = await a.query('SELECT state, lease_owner, lease_token, attempts FROM orders WHERE id=$1', [id]);
+    expect(rows[0]).toMatchObject({ state: 'PAYMENT_UNKNOWN', lease_owner: null, lease_token: null, attempts: 1 });
   });
 });

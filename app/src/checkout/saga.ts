@@ -14,6 +14,14 @@ export const OPEN_STATES = ['RESERVATION_CONFIRMED', 'PAYMENT_PENDING', 'PAYMENT
 export const TERMINAL_STATES = ['CONFIRMED', 'PAYMENT_DECLINED', 'PAYMENT_FAILED'] as const;
 export type OrderState = (typeof OPEN_STATES)[number] | (typeof TERMINAL_STATES)[number];
 
+/**
+ * Who is driving an order. The token is new for every claim, so writes are fenced
+ * per claim: a stalled driver is locked out even when the replica that took over
+ * has the same name (for example its own recovery loop, or itself after a restart).
+ * The owner name is only for history and the dashboard.
+ */
+export interface Lease { owner: string; token: string }
+
 export interface CheckoutBody {
   reservation_id?: string;
   lines?: Line[];
@@ -58,27 +66,28 @@ export async function checkout(db: Db, pay: PaymentProvider, key: string, body: 
     }
 
     const orderId = randomUUID();
+    const lease: Lease = { owner: config.replicaId, token: randomUUID() };
     await tx.query(
-      `INSERT INTO orders (id, reservation_id, idem_key, state, amount_minor, lease_owner, lease_until, history)
-       VALUES ($1,$2,$3,'RESERVATION_CONFIRMED',$4,$5, now() + make_interval(secs => $6), $7)`,
-      [orderId, reservationId, key, amount, config.replicaId, config.leaseSeconds,
-        JSON.stringify([{ state: 'RESERVATION_CONFIRMED', at: new Date().toISOString(), by: config.replicaId }])]);
-    return { orderId };
+      `INSERT INTO orders (id, reservation_id, idem_key, state, amount_minor, lease_owner, lease_token, lease_until, history)
+       VALUES ($1,$2,$3,'RESERVATION_CONFIRMED',$4,$5,$6, now() + make_interval(secs => $7), $8)`,
+      [orderId, reservationId, key, amount, lease.owner, lease.token, config.leaseSeconds,
+        JSON.stringify([{ state: 'RESERVATION_CONFIRMED', at: new Date().toISOString(), by: lease.owner }])]);
+    return { orderId, lease };
   });
 
   if ('done' in first) return first.done!;
-  if ('orderId' in first) await drive(db, pay, first.orderId!, config.replicaId);
+  if ('orderId' in first) await drive(db, pay, first.orderId!, first.lease!);
   const res = await waitForResponse(db, ROUTE, key);
   return res ?? err(503, 'REQUEST_IN_PROGRESS', { retry_after_s: 1 });
 }
 
-/** Compare-and-set a state transition, fenced by the lease owner. */
-async function transition(tx: Tx | Db, id: string, from: OrderState, to: OrderState, owner: string, note?: string): Promise<boolean> {
+/** Compare-and-set a state transition, fenced by the lease token of this claim. */
+async function transition(tx: Tx | Db, id: string, from: OrderState, to: OrderState, lease: Lease, note?: string): Promise<boolean> {
   const r = await tx.query(
     `UPDATE orders SET state=$3, updated_at=now(), lease_until = now() + make_interval(secs => $5),
             history = history || jsonb_build_array(jsonb_build_object('state',$3::text,'at',now(),'by',$4::text,'note',$6::text))
-      WHERE id=$1 AND state=$2 AND lease_owner=$4`,
-    [id, from, to, owner, config.leaseSeconds, note ?? null]);
+      WHERE id=$1 AND state=$2 AND lease_token=$7`,
+    [id, from, to, lease.owner, config.leaseSeconds, note ?? null, lease.token]);
   return r.rowCount === 1;
 }
 
@@ -106,9 +115,9 @@ async function respond(tx: Tx, orderId: string, statusCode: number) {
 }
 
 /** Undo the hold: stock back to available, reservation RELEASED, order -> terminal failure. */
-async function failAndRelease(db: Db, id: string, from: OrderState, to: 'PAYMENT_DECLINED' | 'PAYMENT_FAILED', owner: string, note: string) {
+async function failAndRelease(db: Db, id: string, from: OrderState, to: 'PAYMENT_DECLINED' | 'PAYMENT_FAILED', lease: Lease, note: string) {
   await withTx(db, async (tx) => {
-    if (!(await transition(tx, id, from, to, owner, note))) return;
+    if (!(await transition(tx, id, from, to, lease, note))) return;
     const { rows } = await tx.query('SELECT reservation_id FROM orders WHERE id=$1', [id]);
     await tx.query(`SELECT id FROM reservations WHERE id=$1 FOR UPDATE`, [rows[0].reservation_id]);
     await releaseLines(tx, rows[0].reservation_id);
@@ -118,9 +127,9 @@ async function failAndRelease(db: Db, id: string, from: OrderState, to: 'PAYMENT
 }
 
 /** PAID -> CONFIRMED: held units become sold at exactly the held nodes. Cannot run out of stock. */
-async function allocateAndConfirm(db: Db, id: string, owner: string) {
+async function allocateAndConfirm(db: Db, id: string, lease: Lease) {
   await withTx(db, async (tx) => {
-    if (!(await transition(tx, id, 'PAID', 'CONFIRMED', owner, 'allocated'))) return;
+    if (!(await transition(tx, id, 'PAID', 'CONFIRMED', lease, 'allocated'))) return;
     const { rows } = await tx.query('SELECT reservation_id FROM orders WHERE id=$1', [id]);
     const resId = rows[0].reservation_id;
     await tx.query(`SELECT id FROM reservations WHERE id=$1 FOR UPDATE`, [resId]);
@@ -137,23 +146,23 @@ async function allocateAndConfirm(db: Db, id: string, owner: string) {
   });
 }
 
-/** Hand the order to the reconciler: drop the lease, retry after a backoff. */
-async function parkUnknown(db: Db, id: string, owner: string, attempts: number) {
+/** Hand the order to the reconciler: drop the lease, retry after a backoff. Only from PAYMENT_UNKNOWN, only by this claim. */
+async function parkUnknown(db: Db, id: string, lease: Lease, attempts: number) {
   const backoff = Math.min(30, 2 ** Math.min(attempts, 5)) * 0.5;
   await db.query(
-    `UPDATE orders SET lease_owner=NULL, attempts = attempts + 1, lease_until = now() + make_interval(secs => $3)
-      WHERE id=$1 AND lease_owner=$2`, [id, owner, backoff]);
+    `UPDATE orders SET lease_owner=NULL, lease_token=NULL, attempts = attempts + 1, lease_until = now() + make_interval(secs => $3)
+      WHERE id=$1 AND lease_token=$2 AND state='PAYMENT_UNKNOWN'`, [id, lease.token, backoff]);
 }
 
 /**
  * Push this order's lease forward, only if this replica still owns it and the
  * order is still open. A replica that lost the lease renews nothing.
  */
-export async function renewLease(db: Db, id: string, owner: string): Promise<boolean> {
+export async function renewLease(db: Db, id: string, lease: Lease): Promise<boolean> {
   const r = await db.query(
     `UPDATE orders SET lease_until = now() + make_interval(secs => $3)
-      WHERE id=$1 AND lease_owner=$2 AND state = ANY($4)`,
-    [id, owner, config.leaseSeconds, OPEN_STATES]);
+      WHERE id=$1 AND lease_token=$2 AND state = ANY($4)`,
+    [id, lease.token, config.leaseSeconds, OPEN_STATES]);
   return r.rowCount === 1;
 }
 
@@ -162,41 +171,41 @@ export async function renewLease(db: Db, id: string, owner: string): Promise<boo
  * Used both in-process right after POST /checkout and by the recovery worker
  * after a crash. Every step is safe to repeat.
  */
-export async function drive(db: Db, pay: PaymentProvider, id: string, owner: string): Promise<void> {
+export async function drive(db: Db, pay: PaymentProvider, id: string, lease: Lease): Promise<void> {
   // Heartbeat: a step can take longer than the lease (a slow payment call), so
   // keep renewing while we work. If this process dies, the renewals stop and
   // another replica takes over within leaseSeconds. Correctness never depends
-  // on this: every write below is fenced by lease_owner.
-  const beat = setInterval(() => { renewLease(db, id, owner).catch(() => {}); }, config.leaseRenewMs);
+  // on this: every write below is fenced by the lease token.
+  const beat = setInterval(() => { renewLease(db, id, lease).catch(() => {}); }, config.leaseRenewMs);
   try {
-    await driveSteps(db, pay, id, owner);
+    await driveSteps(db, pay, id, lease);
   } finally {
     clearInterval(beat);
   }
 }
 
-async function driveSteps(db: Db, pay: PaymentProvider, id: string, owner: string): Promise<void> {
+async function driveSteps(db: Db, pay: PaymentProvider, id: string, lease: Lease): Promise<void> {
   for (let step = 0; step < 10; step++) {
-    const { rows } = await db.query('SELECT state, amount_minor, lease_owner, attempts FROM orders WHERE id=$1', [id]);
+    const { rows } = await db.query('SELECT state, amount_minor, lease_token, attempts FROM orders WHERE id=$1', [id]);
     const o = rows[0];
-    if (!o || o.lease_owner !== owner) return;
+    if (!o || o.lease_token !== lease.token) return;
     const state = o.state as OrderState;
 
     switch (state) {
       case 'RESERVATION_CONFIRMED':
-        if (!(await transition(db, id, state, 'PAYMENT_PENDING', owner))) return;
+        if (!(await transition(db, id, state, 'PAYMENT_PENDING', lease))) return;
         break;
 
       case 'PAYMENT_PENDING': {
         // Safe to (re)send after a crash: the provider is idempotent on the order id.
         const r = await pay.charge(id, Number(o.amount_minor));
-        if (r === 'charged') { if (!(await transition(db, id, state, 'PAID', owner, 'charged'))) return; }
-        else if (r === 'declined') { await failAndRelease(db, id, state, 'PAYMENT_DECLINED', owner, 'declined'); return; }
+        if (r === 'charged') { if (!(await transition(db, id, state, 'PAID', lease, 'charged'))) return; }
+        else if (r === 'declined') { await failAndRelease(db, id, state, 'PAYMENT_DECLINED', lease, 'declined'); return; }
         else {
           await withTx(db, async (tx) => {
-            if (await transition(tx, id, state, 'PAYMENT_UNKNOWN', owner, 'timeout')) await respond(tx, id, 202);
+            if (await transition(tx, id, state, 'PAYMENT_UNKNOWN', lease, 'timeout')) await respond(tx, id, 202);
           });
-          await parkUnknown(db, id, owner, 0);
+          await parkUnknown(db, id, lease, 0);
           return;
         }
         break;
@@ -205,14 +214,14 @@ async function driveSteps(db: Db, pay: PaymentProvider, id: string, owner: strin
       case 'PAYMENT_UNKNOWN': {
         // Never guess. Ask the provider for a definite answer (and fence late charges).
         const r = await pay.reconcile(id);
-        if (r === 'charged') { if (!(await transition(db, id, state, 'PAID', owner, 'reconciled:charged'))) return; }
-        else if (r === 'not_charged') { await failAndRelease(db, id, state, 'PAYMENT_FAILED', owner, 'reconciled:not_charged'); return; }
-        else { await parkUnknown(db, id, owner, Number(o.attempts) + 1); return; }
+        if (r === 'charged') { if (!(await transition(db, id, state, 'PAID', lease, 'reconciled:charged'))) return; }
+        else if (r === 'not_charged') { await failAndRelease(db, id, state, 'PAYMENT_FAILED', lease, 'reconciled:not_charged'); return; }
+        else { await parkUnknown(db, id, lease, Number(o.attempts) + 1); return; }
         break;
       }
 
       case 'PAID':
-        await allocateAndConfirm(db, id, owner);
+        await allocateAndConfirm(db, id, lease);
         break;
 
       default:
