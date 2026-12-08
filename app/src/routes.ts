@@ -17,9 +17,12 @@ function validLines(lines: unknown): string | null {
   }
   return null;
 }
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const isUuid = (v: unknown): v is string => typeof v === 'string' && UUID.test(v);
+
 function validDest(d: any): string | null {
   if (d === undefined) return null;
-  return typeof d?.x === 'number' && typeof d?.y === 'number' ? null : 'destination must be {x:number, y:number} in km';
+  return Number.isFinite(d?.x) && Number.isFinite(d?.y) ? null : 'destination must be {x:number, y:number} in km';
 }
 
 export function registerRoutes(app: FastifyInstance, db: Db, pay: PaymentProvider) {
@@ -68,8 +71,9 @@ export function registerRoutes(app: FastifyInstance, db: Db, pay: PaymentProvide
 
   app.get('/reservations/:id', async (req, reply) => {
     const { id } = req.params as any;
+    if (!isUuid(id)) return reply.code(404).send({ error: 'NOT_FOUND' });
     const { rows } = await db.query(
-      `SELECT id, status, amount_minor, created_at, expires_at, closed_at, plan FROM reservations WHERE id::text=$1`, [id]);
+      `SELECT id, status, amount_minor, created_at, expires_at, closed_at, plan FROM reservations WHERE id=$1`, [id]);
     if (!rows[0]) return reply.code(404).send({ error: 'NOT_FOUND' });
     const { rows: lines } = await db.query(
       'SELECT sku, node_id, qty FROM reservation_lines WHERE reservation_id=$1 ORDER BY sku, node_id', [rows[0].id]);
@@ -79,7 +83,10 @@ export function registerRoutes(app: FastifyInstance, db: Db, pay: PaymentProvide
   app.post('/checkout', async (req, reply) => {
     const key = idemKey(req, reply); if (!key) return;
     const body = (req.body ?? {}) as CheckoutBody;
-    if (!body.reservation_id) {
+    if (body.reservation_id !== undefined) {
+      if (!isUuid(body.reservation_id)) return reply.code(400).send({ error: 'BAD_REQUEST', message: 'reservation_id must be a uuid' });
+      if (body.lines !== undefined) return reply.code(400).send({ error: 'BAD_REQUEST', message: 'send reservation_id or lines, not both' });
+    } else {
       const bad = validLines(body.lines) ?? validDest(body.destination);
       if (bad) return reply.code(400).send({ error: 'BAD_REQUEST', message: `reservation_id or ${bad}` });
     }
@@ -89,15 +96,19 @@ export function registerRoutes(app: FastifyInstance, db: Db, pay: PaymentProvide
   });
 
   app.get('/orders/:id', async (req, reply) => {
-    const v = await orderView(db, (req.params as any).id).catch(() => null);
+    const { id } = req.params as any;
+    if (!isUuid(id)) return reply.code(404).send({ error: 'NOT_FOUND' });
+    const v = await orderView(db, id);
     return v ?? reply.code(404).send({ error: 'NOT_FOUND' });
   });
 
   /** "Why this node": the stored allocation explanation for an order. */
   app.get('/orders/:id/allocation', async (req, reply) => {
+    const { id } = req.params as any;
+    if (!isUuid(id)) return reply.code(404).send({ error: 'NOT_FOUND' });
     const { rows } = await db.query(
       `SELECT o.id, o.state, r.plan, r.dest_x, r.dest_y FROM orders o JOIN reservations r ON r.id=o.reservation_id
-        WHERE o.id::text=$1`, [(req.params as any).id]);
+        WHERE o.id=$1`, [id]);
     if (!rows[0]) return reply.code(404).send({ error: 'NOT_FOUND' });
     return { order_id: rows[0].id, status: rows[0].state, destination: { x: rows[0].dest_x, y: rows[0].dest_y }, ...rows[0].plan };
   });

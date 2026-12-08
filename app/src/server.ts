@@ -1,30 +1,20 @@
-import Fastify from 'fastify';
 import { config } from './config.js';
 import { createPool, migrate } from './db.js';
-import { registerRoutes } from './routes.js';
+import { buildApp } from './app.js';
 import { startWorkers } from './workers.js';
 import { httpPayment } from './payment/client.js';
 
-const app = Fastify({ logger: { level: process.env.LOG_LEVEL ?? 'info' }, disableRequestLogging: true });
 const db = createPool(config.databaseUrl, Number(process.env.DB_POOL ?? 30));
 
 for (let i = 0; ; i++) {
   try { await migrate(db); break; } catch (e: any) {
     if (i > 30) throw e;
-    app.log.warn({ err: e.message }, 'database not ready, retrying');
+    console.warn('database not ready, retrying:', e.message);
     await new Promise((r) => setTimeout(r, 1000));
   }
 }
 
-app.addHook('onSend', async (_req, reply) => { reply.header('x-replica', config.replicaId); });
-app.setErrorHandler((err: any, _req, reply) => {
-  if (err.code === '23514') return reply.code(409).send({ error: 'OUT_OF_STOCK', detail: 'constraint' });
-  if (err.statusCode && err.statusCode < 500) return reply.code(err.statusCode).send({ error: err.code ?? 'BAD_REQUEST', message: err.message });
-  app.log.error(err);
-  return reply.code(503).send({ error: 'UNAVAILABLE', message: err.message });
-});
-
-registerRoutes(app, db, httpPayment);
+const app = buildApp(db, httpPayment);
 const stop = config.workersEnabled
   ? startWorkers(db, httpPayment, (msg, extra) => app.log.info(extra ?? {}, msg))
   : () => {};

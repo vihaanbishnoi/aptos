@@ -4,8 +4,17 @@ import { config } from './config.js';
 
 export interface StoredResponse { statusCode: number; body: unknown }
 
+/** JSON with object keys sorted at every level: a client that re-serialises its retry in another key order is the same request. */
+export function canonicalJson(v: unknown): string {
+  if (Array.isArray(v)) return `[${v.map(canonicalJson).join(',')}]`;
+  if (v && typeof v === 'object') {
+    return `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${canonicalJson((v as any)[k])}`).join(',')}}`;
+  }
+  return JSON.stringify(v ?? null);
+}
+
 export const hashRequest = (body: unknown) =>
-  createHash('sha256').update(JSON.stringify(body ?? null)).digest('hex');
+  createHash('sha256').update(canonicalJson(body)).digest('hex');
 
 export type Claim =
   | { kind: 'claimed' }
