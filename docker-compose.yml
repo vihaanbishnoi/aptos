@@ -1,7 +1,7 @@
 name: aptos-inventory
 
 x-api: &api
-  build: ./app
+  build: { context: ./app, target: runtime }
   restart: unless-stopped
   depends_on:
     postgres: { condition: service_healthy }
@@ -64,3 +64,25 @@ services:
     build: { context: ., dockerfile: dashboard/Dockerfile }
     ports: ["8080:80"]
     depends_on: [api1, api2]
+
+  # ---- on-demand tools (not started by `docker compose up`)
+  tests:
+    profiles: ["tools"]
+    build: { context: ./app, target: test }
+    environment:
+      TEST_ADMIN_URL: postgres://app:app@postgres:5432/inventory
+      TEST_DATABASE_URL: postgres://app:app@postgres:5432/inventory_test
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  harness:
+    profiles: ["tools"]
+    build: { context: ., dockerfile: harness/Dockerfile }
+    environment:
+      DATABASE_URL: postgres://app:app@postgres:5432/inventory
+      PAYMENT: http://payment:4000
+      TARGETS: http://api1:3000,http://api2:3000
+    volumes:
+      - ./harness/out:/repo/harness/out
+    depends_on:
+      postgres: { condition: service_healthy }

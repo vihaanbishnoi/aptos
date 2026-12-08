@@ -6,7 +6,13 @@ COPY tsconfig.json ./
 COPY src ./src
 RUN npx tsc -p tsconfig.json && cp src/schema.sql dist/src/schema.sql
 
-FROM node:22-alpine
+# `docker compose run --rm tests` runs the hard-core test suite against the compose Postgres
+FROM build AS test
+COPY vitest.config.ts ./
+COPY test ./test
+CMD ["npx", "vitest", "run"]
+
+FROM node:22-alpine AS runtime
 WORKDIR /app
 ENV NODE_ENV=production
 COPY package*.json ./
