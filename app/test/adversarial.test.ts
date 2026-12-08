@@ -111,6 +111,23 @@ describe('adversarial: duplicate storms', () => {
   });
 });
 
+describe('adversarial: hot SKU near sell-out', () => {
+  it('300 shoppers for 60 units over 5 nodes: exactly 60 holds, and no "sold out" while a unit is left', async () => {
+    await fixture(a, {
+      nodes: [['W1', 10], ['W2', 20], ['W3', 30], ['S1', 5], ['S2', 15]],
+      skus: [['H', 1000]],
+      stock: [['H', 'W1', 14, 2], ['H', 'W2', 14, 2], ['H', 'W3', 14, 2], ['H', 'S1', 14, 2], ['H', 'S2', 14, 2]],
+    });
+    const outs = await Promise.all(Array.from({ length: 300 }, (_, i) => hold(i % 2 ? a : b, [{ sku: 'H', qty: 1 }])));
+    const ok = outs.filter((o) => o.ok).length;
+    const contention = outs.filter((o: any) => !o.ok && o.detail?.reason === 'contention').length;
+    expect(contention).toBe(0);      // every refusal is a real sell-out
+    expect(ok).toBe(60);
+    const { rows } = await a.query(`SELECT sum(reserved)::int r, sum(initial - reserved - sold - safety)::int left FROM stock`);
+    expect(rows[0]).toEqual({ r: 60, left: 0 });
+  });
+});
+
 describe('adversarial: deadlock-prone carts', () => {
   it('300 multi-line carts in random line order on two replicas, with releases racing: no error escapes, ledgers agree', async () => {
     const skus = ['A', 'B', 'C', 'D', 'E'];

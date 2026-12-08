@@ -54,16 +54,21 @@ export function registerRoutes(app: FastifyInstance, db: Db, pay: PaymentProvide
       if (c.kind === 'replay') return c.response;
       if (c.kind === 'mismatch') return { statusCode: 422, body: { error: 'IDEMPOTENCY_KEY_REUSED' } };
       if (c.kind === 'in_progress') return 'wait';
-      const r = await reserve(tx, body.lines, body.destination ?? { x: 0, y: 0 });
-      const res: StoredResponse = r.ok
-        ? { statusCode: 201, body: {
-            reservation_id: r.reservationId, status: 'HELD', expires_at: r.expiresAt, amount_minor: r.amountMinor,
-            lines: r.result.plan!.assignments.map((a) => ({ sku: a.sku, node_id: a.nodeId, qty: a.qty })),
-            shipments: r.result.plan!.shipments, total_km: r.result.plan!.totalKm } }
-        : { statusCode: r.code === 'OUT_OF_STOCK' ? 409 : 422, body: { error: r.code, detail: r.detail } };
-      await complete(tx, 'reservations', key, res);
+      let res: StoredResponse | null = null;
+      // the response is stored before the stock is taken (see reserve): it commits with the hold or not at all
+      const r = await reserve(tx, body.lines, body.destination ?? { x: 0, y: 0 }, 'HELD', async (p) => {
+        res = { statusCode: 201, body: {
+          reservation_id: p.reservationId, status: 'HELD', expires_at: p.expiresAt, amount_minor: p.amountMinor,
+          lines: p.result.plan!.assignments.map((a) => ({ sku: a.sku, node_id: a.nodeId, qty: a.qty })),
+          shipments: p.result.plan!.shipments, total_km: p.result.plan!.totalKm } };
+        await complete(tx, 'reservations', key, res);
+      });
+      if (!r.ok) {
+        res = { statusCode: r.code === 'OUT_OF_STOCK' ? 409 : 422, body: { error: r.code, detail: r.detail } };
+        await complete(tx, 'reservations', key, res);
+      }
       crashPoint('hold_uncommitted');
-      return res;
+      return res!;
     });
     if (out === 'wait') {
       const r = await waitForResponse(db, 'reservations', key);

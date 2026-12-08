@@ -5,20 +5,22 @@ import { config } from '../config.js';
 
 export interface Destination { x: number; y: number }
 
-export type ReserveOutcome =
-  | { ok: true; reservationId: string; expiresAt: string; amountMinor: number; result: AllocationResult; attempts: number }
-  | { ok: false; code: 'OUT_OF_STOCK' | 'UNKNOWN_SKU'; detail: unknown };
+export type Placed = { ok: true; reservationId: string; expiresAt: string; amountMinor: number; result: AllocationResult; attempts: number };
+export type ReserveOutcome = Placed | { ok: false; code: 'OUT_OF_STOCK' | 'UNKNOWN_SKU'; detail: unknown };
 
 /**
  * Read current stock on the shelf for the cart's SKUs (a snapshot: may be stale,
  * never trusted for correctness). Only units above safety stock are offered to the
  * allocator; the units safety stock holds back are kept for the explanation.
  */
-export async function loadCandidates(tx: Tx, skus: string[], dest: Destination): Promise<Candidate[]> {
+export async function loadCandidates(tx: Tx, skus: string[], dest: Destination, lock = false): Promise<Candidate[]> {
+  // lock: read the rows FOR UPDATE, in the same (sku, node) order every writer locks in, so
+  // the plan is made on current numbers that nobody can change before this transaction ends
   const { rows } = await tx.query(
     `SELECT s.node_id, n.x_km, n.y_km, s.sku, s.initial - s.reserved - s.sold AS on_shelf, s.safety
        FROM stock s JOIN nodes n ON n.id = s.node_id
-      WHERE s.sku = ANY($1) AND s.initial - s.reserved - s.sold > 0`,
+      WHERE s.sku = ANY($1) AND s.initial - s.reserved - s.sold > 0
+      ${lock ? 'ORDER BY s.sku, s.node_id FOR UPDATE OF s' : ''}`,
     [skus],
   );
   const byNode = new Map<string, Candidate>();
@@ -39,10 +41,18 @@ export async function loadCandidates(tx: Tx, skus: string[], dest: Destination):
  * Place a hold inside the caller's transaction.
  * The plan comes from a snapshot; each unit is then taken with a guarded
  * single-row UPDATE. If any row lost a race, roll back to the savepoint and
- * re-plan with fresh numbers. The CHECK constraint is the last line of defence.
+ * re-plan with fresh numbers; the last attempt plans on locked rows, so it
+ * cannot lose. The CHECK constraint is the last line of defence.
+ *
+ * The guarded UPDATEs run last. A stock row stays locked from its UPDATE to
+ * COMMIT, and on a hot SKU every other shopper waits for that lock, so the
+ * hold's own rows, and whatever the caller must write with it (`onPlaced`:
+ * the stored response, the order row), are written first. On a lost race the
+ * savepoint rollback undoes them too.
  */
 export async function reserve(
   tx: Tx, rawLines: Line[], dest: Destination, status: 'HELD' | 'CHECKOUT' = 'HELD',
+  onPlaced?: (placed: Placed) => Promise<void>,
 ): Promise<ReserveOutcome> {
   const lines = rawLines.map((l) => ({ sku: String(l.sku), qty: Math.trunc(l.qty) }));
   const skus = [...new Set(lines.map((l) => l.sku))].sort();
@@ -56,7 +66,10 @@ export async function reserve(
 
   let last: AllocationResult | null = null;
   for (let attempt = 1; attempt <= config.reserveMaxAttempts; attempt++) {
-    const candidates = await loadCandidates(tx, skus, dest);
+    // Optimistic first (no locks while planning). If every optimistic try lost a race, the
+    // last one locks the rows first: it cannot lose, so a 409 means the stock is really gone,
+    // never "somebody was faster three times".
+    const candidates = await loadCandidates(tx, skus, dest, attempt === config.reserveMaxAttempts);
     const result = allocate(lines, candidates, config.allocMaxExpansions, config.allocMaxMs);
     last = result;
     if (!result.feasible || !result.plan) {
@@ -68,6 +81,20 @@ export async function reserve(
       a.sku === b.sku ? (a.nodeId < b.nodeId ? -1 : 1) : a.sku < b.sku ? -1 : 1);
 
     await tx.query('SAVEPOINT reserve_attempt');
+    const id = randomUUID();
+    const { rows } = await tx.query(
+      `INSERT INTO reservations (id, status, dest_x, dest_y, amount_minor, plan, expires_at)
+       VALUES ($1,$2,$3,$4,$5,$6, now() + make_interval(secs => $7)) RETURNING expires_at`,
+      [id, status, dest.x, dest.y, amountMinor, explainDoc(result, candidates, attempt), config.holdTtlSeconds],
+    );
+    await tx.query(
+      `INSERT INTO reservation_lines (reservation_id, sku, node_id, qty)
+       SELECT $1, * FROM unnest($2::text[], $3::text[], $4::int[])`,
+      [id, assignments.map((a) => a.sku), assignments.map((a) => a.nodeId), assignments.map((a) => a.qty)]);
+    const placed: Placed = { ok: true, reservationId: id, expiresAt: rows[0].expires_at.toISOString(), amountMinor, result, attempts: attempt };
+    if (onPlaced) await onPlaced(placed);
+
+    // last: take the units, rows locked in (sku, node) order
     let lost = false;
     for (const a of assignments) {
       const r = await tx.query(
@@ -78,20 +105,7 @@ export async function reserve(
       if (r.rowCount !== 1) { lost = true; break; }
     }
     if (lost) { await tx.query('ROLLBACK TO SAVEPOINT reserve_attempt'); continue; }
-    await tx.query('RELEASE SAVEPOINT reserve_attempt');
-
-    const id = randomUUID();
-    const planDoc = explainDoc(result, candidates, attempt);
-    const { rows } = await tx.query(
-      `INSERT INTO reservations (id, status, dest_x, dest_y, amount_minor, plan, expires_at)
-       VALUES ($1,$2,$3,$4,$5,$6, now() + make_interval(secs => $7)) RETURNING expires_at`,
-      [id, status, dest.x, dest.y, amountMinor, planDoc, config.holdTtlSeconds],
-    );
-    for (const a of assignments) {
-      await tx.query('INSERT INTO reservation_lines (reservation_id, sku, node_id, qty) VALUES ($1,$2,$3,$4)',
-        [id, a.sku, a.nodeId, a.qty]);
-    }
-    return { ok: true, reservationId: id, expiresAt: rows[0].expires_at.toISOString(), amountMinor, result, attempts: attempt };
+    return placed;   // the savepoint is left for COMMIT to drop: one round trip less inside the lock
   }
   return { ok: false, code: 'OUT_OF_STOCK', detail: { reason: 'contention', short_skus: last?.shortSkus ?? [] } };
 }

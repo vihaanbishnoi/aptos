@@ -48,8 +48,14 @@ export async function checkout(db: Db, pay: PaymentProvider, key: string, body: 
 
     const fail = async (r: StoredResponse) => { await complete(tx, ROUTE, key, r); return { done: r }; };
 
-    let reservationId: string;
-    let amount: number;
+    const orderId = randomUUID();
+    const lease: Lease = { owner: config.replicaId, token: randomUUID() };
+    const createOrder = (reservationId: string, amount: number) => tx.query(
+      `INSERT INTO orders (id, reservation_id, idem_key, state, amount_minor, lease_owner, lease_token, lease_until, history)
+       VALUES ($1,$2,$3,'RESERVATION_CONFIRMED',$4,$5,$6, now() + make_interval(secs => $7), $8)`,
+      [orderId, reservationId, key, amount, lease.owner, lease.token, config.leaseSeconds,
+        JSON.stringify([{ state: 'RESERVATION_CONFIRMED', at: new Date().toISOString(), by: lease.owner }])]);
+
     if (body.reservation_id) {
       const { rows } = await tx.query(
         `SELECT id, status, amount_minor, expires_at > now() AS live FROM reservations WHERE id = $1 FOR UPDATE`,
@@ -60,20 +66,13 @@ export async function checkout(db: Db, pay: PaymentProvider, key: string, body: 
       if (r.status === 'EXPIRED' || (r.status === 'HELD' && !r.live)) return fail(err(410, 'RESERVATION_EXPIRED'));
       if (r.status !== 'HELD') return fail(err(409, 'RESERVATION_NOT_HELD', { reservation_status: r.status }));
       await tx.query(`UPDATE reservations SET status='CHECKOUT' WHERE id=$1`, [r.id]);
-      reservationId = r.id; amount = Number(r.amount_minor);
+      await createOrder(r.id, Number(r.amount_minor));
     } else {
-      const res = await reserve(tx, body.lines!, body.destination ?? { x: 0, y: 0 }, 'CHECKOUT');
+      // inline: the order row is written before the stock is taken (see reserve), and rolls back with a lost race
+      const res = await reserve(tx, body.lines!, body.destination ?? { x: 0, y: 0 }, 'CHECKOUT',
+        async (p) => { await createOrder(p.reservationId, p.amountMinor); });
       if (!res.ok) return fail(err(res.code === 'OUT_OF_STOCK' ? 409 : 422, res.code, { detail: res.detail }));
-      reservationId = res.reservationId; amount = res.amountMinor;
     }
-
-    const orderId = randomUUID();
-    const lease: Lease = { owner: config.replicaId, token: randomUUID() };
-    await tx.query(
-      `INSERT INTO orders (id, reservation_id, idem_key, state, amount_minor, lease_owner, lease_token, lease_until, history)
-       VALUES ($1,$2,$3,'RESERVATION_CONFIRMED',$4,$5,$6, now() + make_interval(secs => $7), $8)`,
-      [orderId, reservationId, key, amount, lease.owner, lease.token, config.leaseSeconds,
-        JSON.stringify([{ state: 'RESERVATION_CONFIRMED', at: new Date().toISOString(), by: lease.owner }])]);
     return { orderId, lease };
   });
 
@@ -123,9 +122,9 @@ async function failAndRelease(db: Db, id: string, from: OrderState, to: 'PAYMENT
     if (!(await transition(tx, id, from, to, lease, note))) return;
     const { rows } = await tx.query('SELECT reservation_id FROM orders WHERE id=$1', [id]);
     await tx.query(`SELECT id FROM reservations WHERE id=$1 FOR UPDATE`, [rows[0].reservation_id]);
-    await releaseLines(tx, rows[0].reservation_id);
     await tx.query(`UPDATE reservations SET status='RELEASED', closed_at=now() WHERE id=$1`, [rows[0].reservation_id]);
     await respond(tx, id, 402);
+    await releaseLines(tx, rows[0].reservation_id);   // stock rows last: locked only until COMMIT
     crashPoint('release_uncommitted');
   });
 }
@@ -138,15 +137,17 @@ async function allocateAndConfirm(db: Db, id: string, lease: Lease) {
     const resId = rows[0].reservation_id;
     await tx.query(`SELECT id FROM reservations WHERE id=$1 FOR UPDATE`, [resId]);
     const { rows: lines } = await tx.query(
-      'SELECT sku, node_id, qty FROM reservation_lines WHERE reservation_id=$1 ORDER BY sku, node_id', [resId]);
+      `INSERT INTO allocations (order_id, sku, node_id, qty)
+       SELECT $1, sku, node_id, qty FROM reservation_lines WHERE reservation_id=$2
+       RETURNING sku, node_id, qty`, [id, resId]);
+    await tx.query(`UPDATE reservations SET status='CONSUMED', closed_at=now() WHERE id=$1`, [resId]);
+    await respond(tx, id, 201);
+    // stock rows last, in (sku, node) order: each is locked only until COMMIT
+    lines.sort((x, y) => (x.sku === y.sku ? (x.node_id < y.node_id ? -1 : 1) : x.sku < y.sku ? -1 : 1));
     for (const l of lines) {
       await tx.query('UPDATE stock SET reserved = reserved - $3, sold = sold + $3 WHERE sku=$1 AND node_id=$2',
         [l.sku, l.node_id, l.qty]);
-      await tx.query('INSERT INTO allocations (order_id, sku, node_id, qty) VALUES ($1,$2,$3,$4)',
-        [id, l.sku, l.node_id, l.qty]);
     }
-    await tx.query(`UPDATE reservations SET status='CONSUMED', closed_at=now() WHERE id=$1`, [resId]);
-    await respond(tx, id, 201);
   });
 }
 

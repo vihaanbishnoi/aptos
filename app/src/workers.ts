@@ -21,8 +21,8 @@ export async function sweepExpired(db: Db, batch = 200): Promise<number> {
       const locked = await tx.query(
         `SELECT id FROM reservations WHERE id=$1 AND status='HELD' AND expires_at <= now() FOR UPDATE SKIP LOCKED`, [id]);
       if (locked.rowCount !== 1) return false;
-      await releaseLines(tx, id);
       await tx.query(`UPDATE reservations SET status='EXPIRED', closed_at=now() WHERE id=$1`, [id]);
+      await releaseLines(tx, id);   // stock rows last: locked only until COMMIT
       crashPoint('release_uncommitted');
       return true;
     });
