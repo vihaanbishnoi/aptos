@@ -63,7 +63,7 @@ Undo: confirming the hold (`HELD → CHECKOUT`, which stops expiry) is undone by
 
 - **Objective:** fewest nodes, then least total km, then node ids; only units above safety stock count. **Search:** depth-first; branch on the uncovered line with the fewest candidate nodes, most-covering nodes first; prune a branch that needs more nodes than the best plan, or as many with more km. The better of nearest-per-line and set-cover greedy seeds the bound.
 - **Cost:** ≤ 20,000 steps or 25 ms. 2–4 line carts p99 0.08 ms; 20–50 lines p50 1.5 ms, 12.5% stop at the budget (`optimal: false`). Candidate read: a primary-key range scan (0.43 ms on 1M rows).
-- **Checked** against brute force on 8,000+ carts: optimal whenever the search finishes, every explanation true. Split shipments 92% → 41% (realistic carts), 88% → 0% (traps); live: 11–13% fewer parcels, more km.
+- **Checked** against brute force on 8,000+ carts: optimal whenever the search finishes, every explanation true. Split shipments 92% → 41% (realistic carts), 88% → 0% (traps); live: 14% fewer parcels, more km.
 
 ## 8. Assumptions, what is left out, and the remaining risk
 

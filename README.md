@@ -83,7 +83,7 @@ docker compose run --rm harness npx tsx src/check.ts --wait 380 # wait until qui
 
 ### Results on this machine (MacBook, Docker Desktop)
 
-Run on the final app code (`app/` unchanged since `4ac88b2`): the recovery-time and 5,000-in-flight runs, the scale table, the crash-point table and the last hot-SKU column. Taken from earlier commits, which are in the history: the ten-run table (`fb4b97e`, before the allocator's one-pass setup), the 18.9 s figure and the first three hot-SKU columns. Absolute speed varies a lot between batches on this laptop, so compare figures within one table.
+Run on the final app code (`app/` unchanged since `4ac88b2`): the recovery-time and 5,000-in-flight runs, the scale table, the crash-point table, the live-sale savings row and the last hot-SKU column. Taken from earlier commits, which are in the history: the ten-run table (`fb4b97e`, before the allocator's one-pass setup), the 18.9 s figure and the first three hot-SKU columns. Absolute speed varies a lot between batches on this laptop, so compare figures within one table.
 
 **Ten chaos runs in a row** (`./harness/chaos-repeat.sh`, 5,000 shoppers each, 250 in flight):
 
@@ -108,7 +108,7 @@ Run on the final app code (`app/` unchanged since `4ac88b2`): the recovery-time 
   - The checker is itself tested: `check-selftest.ts` corrupts the records 10 ways and requires it to catch each.
 - **After run 10, with no API calls, reserved stock returned to 0** and no saga was left open.
 - **Checkout p99 during a kill** was 18.9 s with the original 15 s lease. It is now 1.8–6.7 s (median 2.9 s over the seven kill runs above) with a 4 s lease renewed every second, and with stock rows written last. The rest of the p99 is clients backing off before retrying on the other replica.
-- **Recovery time.** `check.ts` splits sagas that changed replica into those taken over after their replica stopped mid-saga (the kill) and those a reconciler picked up from `PAYMENT_UNKNOWN`, which any replica may do. For takeovers it reports the time from the dead replica's last step to the other's first. Final code, one `./harness/chaos.sh` run (kill with 121 checkouts in flight): 28 takeovers, 4.2–7.4 s (median 5.0 s), about the 4 s lease plus the 1 s recovery loop. The same run: 765 req/s, checkout p50 207 ms, p95 429 ms, p99 1.86 s, 0 requests unanswered, 500 / 500 replays identical, all invariants held, before and after every hold expired.
+- **Recovery time.** `check.ts` splits sagas that changed replica into those taken over after their first replica stopped mid-saga (left in any state but `PAYMENT_UNKNOWN`) and those a reconciler picked up from `PAYMENT_UNKNOWN`, which any replica may do. For takeovers it reports the time from the first replica's last step to the other's first. Final code, one `./harness/chaos.sh` run (kill with 121 checkouts in flight): 28 takeovers, 4.2–7.4 s (median 5.0 s), about the 4 s lease plus the 1 s recovery loop. The same run: 765 req/s, checkout p50 207 ms, p95 429 ms, p99 1.86 s, 0 requests unanswered, 500 / 500 replays identical, all invariants held, before and after every hold expired.
 - **All 5,000 checkouts in flight at once** (`CONCURRENCY=5000 ./harness/chaos.sh`, final code). It slows down rather than breaks:
   - every invariant held, before and after every hold expired; 0 requests unanswered; 500 / 500 replays identical;
   - 489 req/s, checkout p50 2.4 s, p95 4.7 s, p99 14.3 s;
@@ -132,7 +132,7 @@ Run on the final app code (`app/` unchanged since `4ac88b2`): the recovery-time 
 | Last-unit race on two replicas | Exactly one `201`, the other `409 OUT_OF_STOCK` |
 | Split-shipment rate, realistic carts (2,000) | Greedy **92.2%** → branch-and-bound **40.8%**, avg shipments 2.61 → 1.42 |
 | Split-shipment rate, trap set (2,000) | Greedy **87.5%** → branch-and-bound **0.0%** |
-| Live sale under scarcity | 458 parcels instead of 527 for nearest-node shipping (13% fewer, about $552 at $8 a parcel). It costs 1,551 km more in total, because the engine minimises parcels first |
+| Live sale under scarcity (`GET /stats/savings` after the final-code crash-point run) | 380 parcels instead of 442 for nearest-node shipping (14% fewer, $496 at $8 a parcel). It costs 2,322 km more in total, because the engine minimises parcels first |
 | Allocation solve time | 2–4 line carts p99 0.08 ms; 20–50 line carts p50 1.5 ms, capped at 25 ms (see below) |
 | CI on every push | Type checks, 58 tests against Postgres, the allocator oracle, dashboard build, a kill -9 chaos run and the checker self-test on GitHub's runners |
 
