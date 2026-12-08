@@ -30,9 +30,9 @@ jobs:
       - name: Engine - install, type-check, test (concurrency, money, crash recovery, allocator property test)
         working-directory: app
         run: npm ci && npx tsc --noEmit && npx vitest run
-      - name: Harness - install, type-check
+      - name: Harness - install, type-check, allocator vs brute-force oracle
         working-directory: harness
-        run: npm ci && npx tsc --noEmit
+        run: npm ci && npx tsc --noEmit && npx tsx src/alloc-oracle.ts --n 400
       - name: Dashboard - install, type-check, build
         working-directory: dashboard
         run: npm ci && npm run build
@@ -53,6 +53,8 @@ jobs:
           docker compose ps; exit 1
       - name: Chaos run (skips the 5-minute expiry wait)
         run: SKIP_WAIT=1 ./harness/chaos.sh
+      - name: The checker catches corrupted records (9 kinds) and the database refuses an oversell
+        run: docker compose run --rm -T harness npx tsx src/check-selftest.ts
       - name: Allocation vs greedy benchmark
         run: docker compose run --rm -T harness npx tsx src/alloc-bench.ts
       - name: Logs on failure
