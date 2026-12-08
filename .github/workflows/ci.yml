@@ -53,7 +53,7 @@ jobs:
           docker compose ps; exit 1
       - name: Chaos run (skips the 5-minute expiry wait)
         run: SKIP_WAIT=1 ./harness/chaos.sh
-      - name: The checker catches corrupted records (9 kinds) and the database refuses an oversell
+      - name: The checker catches corrupted records (10 kinds) and the database refuses an oversell
         run: docker compose run --rm -T harness npx tsx src/check-selftest.ts
       - name: Allocation vs greedy benchmark
         run: docker compose run --rm -T harness npx tsx src/alloc-bench.ts

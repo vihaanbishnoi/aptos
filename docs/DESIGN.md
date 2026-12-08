@@ -6,7 +6,7 @@
 |---|---|---|
 | H1 | Zero oversell on 2 replicas, no global lock | Every unit moves through a **conditional update of one `(sku, node)` row**, backed by a `CHECK` constraint. Contention is per row, never per table. |
 | H2 | A payment timeout is neither success nor failure | An explicit **`PAYMENT_UNKNOWN`** state; stock stays held. A reconciler **cancels by key**: "already charged" (continue) or "cancelled" (release; the key can never be charged later). |
-| H3 | Allocation is set cover; greedy splits shipments | **Branch-and-bound** minimising (shipments, km), seeded with greedy, bounded by 20,000 steps **and** 25 ms. |
+| H3 | Allocation is set cover; greedy splits shipments | **Branch-and-bound** minimising (shipments, km), seeded with the better of two greedy plans, bounded by 20,000 steps **and** 25 ms. |
 | H4 | Saga recovery after `kill -9` | The saga is the `orders` row, written **before** each side effect, under a **lease with a per-claim token**. Every replica's recovery loop claims lapsed leases and resumes. |
 
 ## 2. Components
@@ -29,7 +29,7 @@ api1/api2: identical, stateless Node/Fastify (handlers, saga driver, expiry swee
 
 ## 4. Consistency model
 
-- **Stock is strongly consistent, at READ COMMITTED.** The allocator plans on a snapshot, then each line is taken with `UPDATE stock SET reserved = reserved + q WHERE sku=$1 AND node_id=$2 AND initial-reserved-sold-safety >= q`. Zero rows means a lost race: re-plan from a savepoint (4 attempts, then `409`). Rows lock in `(sku, node)` order: no deadlocks.
+- **Stock is strongly consistent, at READ COMMITTED.** The allocator plans on a snapshot, then each line is taken with `UPDATE stock SET reserved = reserved + q WHERE sku=$1 AND node_id=$2 AND initial-reserved-sold-safety >= q`. Zero rows means a lost race: re-plan from a savepoint; the 4th attempt plans on rows read `FOR UPDATE`, so a `409` always means sold out. Rows lock in `(sku, node)` order (no deadlocks), and are written **last**, so a hot row is locked only until commit.
 - **Why hold at node level:** stock is pinned before money is taken, so allocation after payment cannot fail and needs no refund path. Cost: the plan is not re-optimised at checkout.
 - **The saga is eventually consistent and always terminates.** Each transition is a compare-and-set on `(state, lease_token)`. A replica renews its 4 s lease every second while it drives an order; a recovery claim writes a new token, so a stalled driver, even on the same replica, can no longer write.
 - **Idempotency.** A reservation's key commits in the hold's transaction, so a concurrent duplicate blocks on the unique index, then replays. A checkout's key commits with the order row; a duplicate waits (up to 30 s) for the response stored once by whichever replica finishes the saga.
@@ -61,11 +61,11 @@ Undo: confirming the hold (`HELD → CHECKOUT`, which stops expiry) is undone by
 
 ## 7. Allocation
 
-- **Objective:** fewest nodes, then least total km, then node ids; only units above safety stock count. **Search:** depth-first; branch on the uncovered line with the fewest candidate nodes, most-covering nodes first; prune a branch that needs more nodes than the best plan, or as many with more km. Greedy seeds the bound.
-- **Cost:** ≤ 20,000 steps or 25 ms. Seeded network: 2–4 line carts p99 0.13 ms, 20–50 lines about 1 ms. A synthetic 50-line cart over 1,020 nodes hits the 25 ms budget, still 13 shipments vs greedy's 36. The candidate read is a primary-key range scan (0.4 ms on 1M stock rows).
-- **Result:** split-shipment rate 92% → 41% on realistic carts and 88% → 0% on the trap set (`harness/src/alloc-bench.ts`). Under live scarcity: 11–13% fewer parcels, at some cost in km.
+- **Objective:** fewest nodes, then least total km, then node ids; only units above safety stock count. **Search:** depth-first; branch on the uncovered line with the fewest candidate nodes, most-covering nodes first; prune a branch that needs more nodes than the best plan, or as many with more km. The better of nearest-per-line and set-cover greedy seeds the bound.
+- **Cost:** ≤ 20,000 steps or 25 ms. 2–4 line carts p99 0.09 ms; 20–50 lines p50 4 ms, 27% stop at the budget (`optimal: false`). Candidate read: a primary-key range scan (0.4 ms on 1M rows).
+- **Checked** against brute force on 8,000+ carts: optimal whenever the search finishes, every explanation true. Split shipments 92% → 41% (realistic carts), 88% → 0% (traps); live: 11–13% fewer parcels, more km.
 
 ## 8. Left out on purpose, and the remaining risk
 
-- **Hot-SKU sharding.** A SKU's stock is spread over only the nodes that hold it (8.5 on average in the seed, 2 at least), so a SKU stocked at one node is one hot row. Next step: N sub-counters per hot row.
-- **Refunds** (not needed while the provider cancels by key), **Postgres HA** (Postgres down: `503` + `Retry-After`), re-optimising at checkout, auth, tax, road distance.
+- **Hot-SKU sub-counters.** 90% of shoppers on one row: holds 323 → 460–525 req/s once stock is written last; 44 of 60 connections still wait on its commit.
+- **Refunds** (the provider cancels by key), **Postgres HA** (down: `503` + `Retry-After`), checkout re-optimising, auth, tax.

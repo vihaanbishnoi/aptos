@@ -31,6 +31,7 @@ async function main() {
   const anyRow = await one(`SELECT sku, node_id FROM stock WHERE initial - safety - reserved - sold > 0 LIMIT 1`);
   if (!confirmed || !failedOrder || !anyRow) throw new Error('run a load first: need confirmed and failed orders');
 
+  let lied: { id: string; plan: unknown } = { id: '', plan: null };
   const cases: { name: string; expect: string; apply: () => Promise<unknown>; undo: () => Promise<unknown> }[] = [
     { name: 'a reserved counter drifts by one unit', expect: 'counters match the ledgers',
       apply: () => db.query(`UPDATE stock SET reserved = reserved + 1 WHERE sku=$1 AND node_id=$2`, [anyRow.sku, anyRow.node_id]),
@@ -59,6 +60,13 @@ async function main() {
     { name: 'an explanation claims a different distance', expect: '"why this node" explanation matches',
       apply: () => db.query(`UPDATE reservations SET plan = jsonb_set(plan, '{total_km}', to_jsonb((plan->>'total_km')::float + 5)) WHERE id=$1`, [confirmed.reservation_id]),
       undo: () => db.query(`UPDATE reservations SET plan = jsonb_set(plan, '{total_km}', to_jsonb((plan->>'total_km')::float - 5)) WHERE id=$1`, [confirmed.reservation_id]) },
+    { name: 'an explanation gives a rejected node a reason that is not true', expect: '"why this node" explanation matches',
+      // a proven-optimal plan cannot say "not in the best plan found (search cut short)"
+      apply: async () => {
+        lied = await one(`SELECT id, plan FROM reservations WHERE (plan->>'optimal')::bool AND jsonb_array_length(plan->'nearest_rejected') > 0 ORDER BY id LIMIT 1`);
+        await db.query(`UPDATE reservations SET plan = jsonb_set(plan, '{nearest_rejected,0,reason}', '"not_used_by_best_plan_found"') WHERE id=$1`, [lied.id]);
+      },
+      undo: () => db.query(`UPDATE reservations SET plan = $2 WHERE id=$1`, [lied.id, lied.plan]) },
   ];
 
   let bad = 0;

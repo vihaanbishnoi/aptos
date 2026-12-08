@@ -56,7 +56,7 @@ To see it hold ten times in a row, with the payment provider frozen in every thi
 docker compose run --rm tests
 ```
 
-There are 36 tests:
+There are 58 tests:
 - Concurrent holds across two connection pools (two "replicas").
 - The last-unit race.
 - Declined, unknown-then-charged and unknown-then-not-charged payments.
@@ -66,5 +66,18 @@ There are 36 tests:
 - A property test of the allocator against an exhaustive search, and a 50-line cart that stops at the 25 ms time budget.
 - Input mistakes come back as `400`/`404`/`422`, never as a retryable `503`.
 - The worked safety-stock example, including the "why this node" answer.
+- Adversarial: expiry racing checkout, duplicate storms, deadlock-prone carts, a crash at every saga state with every provider outcome, delayed payment success, stale drivers, a provider outage, and 300 shoppers for 60 units (no "sold out" while a unit is left). Each ends with an audit of the records against the provider's ledger.
+- The allocator through the database against brute force, including while other shoppers change the stock.
+
+## 6. Try to break it
+
+```bash
+./harness/crash-points.sh      # kill -9 at each saga transition in turn, then check everything (about 15 min)
+docker compose run --rm harness npx tsx src/check-selftest.ts   # corrupt the records 10 ways: the checker must catch each
+docker compose run --rm harness npx tsx src/alloc-oracle.ts     # the allocator against brute force, 8,000+ carts
+./harness/hot-sku.sh           # 90% of shoppers want one SKU: throughput, p95/p99, lock waiters (about 20 min)
+```
+
+The results, and what each run found and fixed, are in the README under "Adversarial testing".
 
 To understand *why* it is built this way, read [`DESIGN.md`](DESIGN.md).
