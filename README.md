@@ -126,7 +126,7 @@ docker compose run --rm harness npx tsx src/check.ts --wait 380 # wait until qui
 | Split-shipment rate, realistic carts (2,000) | Greedy **92.2%** → branch-and-bound **40.8%**, avg shipments 2.61 → 1.42 |
 | Split-shipment rate, trap set (2,000) | Greedy **87.5%** → branch-and-bound **0.0%** |
 | Live sale under scarcity | 458 parcels instead of 527 for nearest-node shipping (13% fewer, about $552 at $8 a parcel). It costs 1,551 km more in total, because the engine minimises parcels first |
-| Allocation solve time | 2–4 line carts p99 0.09 ms; 20–50 line carts p50 4 ms, capped at 25 ms (see below) |
+| Allocation solve time | 2–4 line carts p99 0.08 ms; 20–50 line carts p50 1.5 ms, capped at 25 ms (see below) |
 | CI on every push | Type checks, 58 tests against Postgres, the allocator oracle, dashboard build, a kill -9 chaos run and the checker self-test on GitHub's runners |
 
 ### Adversarial testing
@@ -141,7 +141,7 @@ The aim was to make it fail. What it found was fixed, and each fix has a test th
 | Under contention near sell-out, 13 of 300 shoppers were told "sold out" while units were left (4 lost races, then `409`) | `hot-sku.sh` scarce run, then a test | The last attempt plans on rows read `FOR UPDATE` in the global lock order, so it cannot lose |
 | The "why this node" API made false claims: "not needed" for nodes with nothing sellable, "greedy would split" when greedy did not ship more parcels, "not needed for min shipments" after the search was cut short | Brute-force oracle checking every statement | Each reason is now a checked fact; the live checker verifies every one on every hold |
 | The greedy baseline counted a SKU named twice in a cart twice (it could plan more units than exist) | Oracle | Lines are merged first, so the baseline is fair |
-| A 50-line cart cut short by the time budget could end worse than a plain set-cover greedy, and overran the 25 ms budget (131 ms) | Oracle; profiling | The search starts from the better of two greedy plans; the clock is read every step |
+| A 50-line cart cut short by the time budget could end worse than a plain set-cover greedy, and overran the 25 ms budget (131 ms; 40 ms of setup on CI's cold runner) | Oracle; profiling; CI | The search starts from the better of two greedy plans; the clock is read every step; setup walks only the SKUs each node holds (10 → 2.9 ms) |
 | A hot row stayed locked across the hold's inserts and the stored response | Lock-wait sampling under skew | Stock rows are written last in every transaction (below) |
 
 **kill -9 at every saga transition** (`./harness/crash-points.sh`, 1,500 checkouts per point, api1 exits on the spot at the named point):
@@ -170,14 +170,14 @@ The aim was to make it fail. What it found was fixed, and each fix has a test th
 
 | Carts | Optimal (= brute force) | Avg shipments: greedy → set-cover greedy → engine | Split rate: greedy → engine | Total km vs greedy | Solve p50 / p95 / p99 |
 |---|---|---|---|---|---|
-| 3,000 random small networks (quantity splits, safety stock, repeated SKUs) | 100% of 1,861 feasible | 2.20 → 1.86 → 1.85 | 65% → 59% | −12% | 0.003 / 0.021 / 0.056 ms |
-| 1,000 with equal distances (tie-breaks) | 100%, same node ids | 1.96 → 1.59 → 1.59 | 59% → 46% | −8% | 0.005 / 0.018 / 0.048 ms |
-| 1,000 traps (nearest node per line splits) | 100% | 3.49 → 1.31 → 1.31 | 100% → 28% | **+155%** (one far hub instead of several near stores) | 0.006 / 0.011 / 0.043 ms |
-| 3,000 realistic carts on the seeded network | 100% of 2,993 | 2.62 → 1.67 → 1.65 | 93% → 55% | −7% | 0.016 / 0.047 / 0.091 ms |
-| 60 carts of 20–50 lines on the seeded network | too big to enumerate (2 checked) | 15.9 → 6.4 → 6.3 | 100% → 100% | −43% | 4.1 / 25.0 / 25.4 ms |
+| 3,000 random small networks (quantity splits, safety stock, repeated SKUs) | 100% of 1,861 feasible | 2.20 → 1.86 → 1.85 | 65% → 59% | −12% | 0.003 / 0.020 / 0.054 ms |
+| 1,000 with equal distances (tie-breaks) | 100%, same node ids | 1.96 → 1.59 → 1.59 | 59% → 46% | −8% | 0.005 / 0.018 / 0.054 ms |
+| 1,000 traps (nearest node per line splits) | 100% | 3.49 → 1.31 → 1.31 | 100% → 28% | **+155%** (one far hub instead of several near stores) | 0.005 / 0.011 / 0.043 ms |
+| 3,000 realistic carts on the seeded network | 100% of 2,993 | 2.62 → 1.67 → 1.65 | 93% → 55% | −7% | 0.013 / 0.037 / 0.080 ms |
+| 60 carts of 20–50 lines on the seeded network | too big to enumerate (2 checked) | 15.9 → 6.4 → 6.3 | 100% → 100% | −43% | 1.5 / 25.0 / 25.0 ms |
 
 - **Every plan** was re-checked: exact quantities, never above sellable (safety stock respected), never worse than either greedy. "Optimal" was never claimed falsely, and every explanation statement held.
-- **Fallback frequency:** the 25 ms budget stopped the search on 0% of small carts and 27% of the 20–50-line carts (it returns its best plan with `optimal: false`). With the step budget cut to 1, 8, 64 or 512 steps on hard instances, the plan was still optimal 83%, 87%, 98% and 100% of the time, because the search starts from the better greedy plan.
+- **Fallback frequency:** the 25 ms budget stopped the search on 0% of small carts and 12.5% of the 20–50-line carts (it returns its best plan with `optimal: false`). With the step budget cut to 1, 8, 64 or 512 steps on hard instances, the plan was still optimal 83%, 87%, 98% and 100% of the time, because the search starts from the better greedy plan.
 - **Concurrent stock changes:** 160 shoppers on two pools re-planned after lost races; every `allocate()` call, re-plans included, was optimal for its own snapshot, and every hold's explanation matched its lines.
 
 **Hot SKU** (`./harness/hot-sku.sh`: 3,000 requests, 64 shoppers, 90% of carts want one SKU stocked at one node; fresh seed per run, payment pinned to "charged", median [min–max] of 5 interleaved runs):
@@ -287,7 +287,7 @@ cd app && npm i && npm test && npm run dev
 - **Reconcile cancels on its first try** (about 1 s after the timeout). A charge that was only slow is cancelled and the sale is lost; the engine trades that for a fast, definite answer that frees the stock.
 - **`PAYMENT_UNKNOWN` has no automatic deadline.** If the provider stays unreachable, the stock stays held (releasing it without an answer could sell units that were paid for). The backlog is in `GET /stats` and each replica logs a warning once the oldest is more than 120 s old.
 - **Hot rows.** A SKU stocked at one node is one row, and every hold of it waits for that row's lock. Writing stock rows last shortened the wait, but under the 90% skew 44 of 60 connections still wait on the row; what is left is mostly the commit itself. Stocking the SKU at 8 nodes halves the waiters but does not remove them, because the allocator sends most carts to the same best-placed nodes. Sub-counters per row are the next step (below).
-- **Very large carts are not always solved optimally.** The search stops after 25 ms with its best plan (`optimal: false` in the explanation), and that plan can depend on machine speed. On the seeded network that happened to 27% of 20–50-line carts with 1–2 units a line; those plans are still never worse than either greedy plan, and the explanation says the search was cut short.
+- **Very large carts are not always solved optimally.** The search stops after 25 ms with its best plan (`optimal: false` in the explanation), and that plan can depend on machine speed. On the seeded network that happened to 12.5% of 20–50-line carts with 1–2 units a line; those plans are still never worse than either greedy plan, and the explanation says the search was cut short.
 - **Idempotency keys are kept forever.** A real deployment would expire them after a retention window (for example 24 h).
 - **Distance is straight-line km on a grid,** not road distance or carrier cost.
 - **No auth, tax or multi-currency.**
