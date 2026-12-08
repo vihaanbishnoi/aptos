@@ -5,7 +5,7 @@ import { registerRoutes } from './routes.js';
 import { startWorkers } from './workers.js';
 import { httpPayment } from './payment/client.js';
 
-const app = Fastify({ logger: { level: process.env.LOG_LEVEL ?? 'info' } });
+const app = Fastify({ logger: { level: process.env.LOG_LEVEL ?? 'info' }, disableRequestLogging: true });
 const db = createPool(config.databaseUrl, Number(process.env.DB_POOL ?? 30));
 
 for (let i = 0; ; i++) {

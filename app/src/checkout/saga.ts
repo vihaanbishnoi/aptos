@@ -69,7 +69,7 @@ export async function checkout(db: Db, pay: PaymentProvider, key: string, body: 
   if ('done' in first) return first.done!;
   if ('orderId' in first) await drive(db, pay, first.orderId!, config.replicaId);
   const res = await waitForResponse(db, ROUTE, key);
-  return res ?? err(409, 'REQUEST_IN_PROGRESS', { retry: true });
+  return res ?? err(503, 'REQUEST_IN_PROGRESS', { retry_after_s: 1 });
 }
 
 /** Compare-and-set a state transition, fenced by the lease owner. */

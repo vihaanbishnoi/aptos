@@ -4,8 +4,8 @@
  *   POST /charges {key, amount_minor}
  *       15% -> 402 declined
  *        5% -> "timeout": responds only after TIMEOUT_DELAY_MS (longer than the
- *              engine's client timeout). The charge lands with 50% probability,
- *              *unless the key was cancelled first* — a realistic late charge.
+ *              engine's client timeout). Half were charged (response lost), half
+ *              were not; some of those land LATE unless the key was cancelled first.
  *       rest -> 200 charged
  *     Idempotent on key: a repeat returns the recorded outcome, never a 2nd charge.
  *   POST /charges/:key/cancel   -> 'charged' if already charged, else tombstones the
@@ -28,7 +28,7 @@ const cfg = {
   force: null as null | 'charged' | 'declined' | 'timeout_charged' | 'timeout_not_charged',
 };
 const ledger = new Map<string, Entry>();
-const stats = { requests: 0, cancels: 0, late_charges_blocked: 0 };
+const stats = { requests: 0, cancels: 0, late_charges_blocked: 0, late_charges_landed: 0 };
 
 const json = (res: http.ServerResponse, code: number, body: unknown) => {
   res.writeHead(code, { 'content-type': 'application/json' });
@@ -60,10 +60,18 @@ const server = http.createServer(async (req, res) => {
     ledger.set(key, e);
     if (mode === 'charged' || mode === 'declined') { e.status = mode; return reply(res, e); }
 
-    await sleep(cfg.timeout_delay_ms);
-    if (e.status === 'cancelled') { stats.late_charges_blocked++; return reply(res, e); }
+    // A timeout hides one of three realities from the engine:
+    //  - charged, but the response was lost        (reconcile must say 'charged')
+    //  - never reached the provider's books        (reconcile must say 'not charged')
+    //  - still in flight and lands LATE            (reconcile must fence it off)
     if (mode === 'timeout_charged') e.status = 'charged';
-    else ledger.delete(key); // never reached the provider's books
+    const late = mode === 'timeout_not_charged' && Math.random() < 0.4;
+    await sleep(cfg.timeout_delay_ms);
+    if (mode === 'timeout_not_charged') {
+      if (e.status === 'cancelled') stats.late_charges_blocked++;
+      else if (late) { e.status = 'charged'; stats.late_charges_landed++; }
+      else ledger.delete(key);
+    }
     return json(res, 504, { status: 'gateway_timeout' });
   }
 
@@ -102,7 +110,7 @@ const server = http.createServer(async (req, res) => {
     return json(res, 200, cfg);
   }
   if (req.method === 'POST' && url.pathname === '/reset') {
-    ledger.clear(); Object.assign(stats, { requests: 0, cancels: 0, late_charges_blocked: 0 });
+    ledger.clear(); Object.assign(stats, { requests: 0, cancels: 0, late_charges_blocked: 0, late_charges_landed: 0 });
     return json(res, 200, { ok: true });
   }
   if (url.pathname === '/health') return json(res, 200, { ok: true });

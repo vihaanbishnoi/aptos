@@ -60,7 +60,7 @@ export function registerRoutes(app: FastifyInstance, db: Db, pay: PaymentProvide
     });
     if (out === 'wait') {
       const r = await waitForResponse(db, 'reservations', key);
-      return r ? send(reply, r) : reply.code(409).send({ error: 'REQUEST_IN_PROGRESS' });
+      return r ? send(reply, r) : reply.code(503).header('retry-after', '1').send({ error: 'REQUEST_IN_PROGRESS' });
     }
     return send(reply, out);
   });
@@ -82,7 +82,9 @@ export function registerRoutes(app: FastifyInstance, db: Db, pay: PaymentProvide
       const bad = validLines(body.lines) ?? validDest(body.destination);
       if (bad) return reply.code(400).send({ error: 'BAD_REQUEST', message: `reservation_id or ${bad}` });
     }
-    return send(reply, await checkout(db, pay, key, body));
+    const res = await checkout(db, pay, key, body);
+    if (res.statusCode === 503) reply.header('retry-after', '1');
+    return send(reply, res);
   });
 
   app.get('/orders/:id', async (req, reply) => {

@@ -12,7 +12,7 @@ x-api: &api
     HOLD_TTL_SECONDS: ${HOLD_TTL_SECONDS:-300}
     PAYMENT_TIMEOUT_MS: 1500
     LEASE_SECONDS: 15
-    LOG_LEVEL: warn
+    LOG_LEVEL: info
   healthcheck:
     test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/health"]
     interval: 3s
