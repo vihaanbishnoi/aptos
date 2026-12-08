@@ -90,7 +90,7 @@ request ─confirm reservation─▶ RESERVATION_CONFIRMED ─▶ PAYMENT_PENDIN
 
 - **The trade-off:** a short lease means a crash is noticed fast, but a slow step (a 1.5 s payment call) could outlive it and let a second replica start the same order.
 - **What we do:** the lease is short (4 s), and the replica driving an order renews it every second, so a live replica never loses an order mid-step. Killed replicas stop renewing.
-- **Measured effect:** checkout p99 during a `kill -9` went from 18.9 s (15 s lease) to about 5.6 s.
+- **Measured effect:** checkout p99 during a `kill -9` went from 18.9 s (15 s lease) to a median of 5.6 s over 10 runs.
 - **Safety does not depend on timing.** Every write is fenced by `lease_owner`, and the charge is idempotent. A replica that loses its lease (a long GC pause, say) cannot change the order; the worst case is a repeated idempotent call.
 
 ## 7. Allocation (H3)
