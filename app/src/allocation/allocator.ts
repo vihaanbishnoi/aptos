@@ -84,13 +84,16 @@ export function mergeLines(rawLines: Line[]): Line[] {
 export function greedyAllocate(rawLines: Line[], candidates: Candidate[]): Plan | null {
   const lines = mergeLines(rawLines); // else two lines of one SKU could both count the same units
   const byDist = [...candidates].sort((a, b) => a.distKm - b.distKm || cmp(a.nodeId, b.nodeId));
+  // the nodes holding each cart SKU, nearest first (one pass over what each node holds)
+  const holders = new Map<string, Candidate[]>(lines.map((l) => [l.sku, []]));
+  for (const c of byDist) for (const sku in c.sellable) if (c.sellable[sku] > 0) holders.get(sku)?.push(c);
   const chosen = new Map<string, Candidate>();
   for (const line of lines) {
     let need = line.qty;
     // prefer the nearest node that can fill the whole line, else fill progressively
-    const whole = byDist.find((c) => (c.sellable[line.sku] ?? 0) >= need);
+    const whole = holders.get(line.sku)!.find((c) => c.sellable[line.sku] >= need);
     if (whole) { chosen.set(whole.nodeId, whole); continue; }
-    for (const c of byDist) {
+    for (const c of holders.get(line.sku)!) {
       if (need === 0) break;
       const have = c.sellable[line.sku] ?? 0;
       if (have > 0) { chosen.set(c.nodeId, c); need -= Math.min(need, have); }
@@ -110,7 +113,7 @@ function coverGreedy(lines: Line[], candidates: Candidate[]): Plan | null {
   const rem = new Map(lines.map((l) => [l.sku, l.qty]));
   let open = lines.reduce((s, l) => s + l.qty, 0);
   // each node's cart SKUs, listed once: most nodes hold a few of a big cart's SKUs
-  const left = candidates.map((c) => ({ c, has: lines.filter((l) => (c.sellable[l.sku] ?? 0) > 0).map((l) => [l.sku, c.sellable[l.sku]] as const) }));
+  const left = candidates.map((c) => ({ c, has: Object.keys(c.sellable).filter((sku) => rem.has(sku) && c.sellable[sku] > 0).map((sku) => [sku, c.sellable[sku]] as const) }));
   const chosen: Candidate[] = [];
   while (open > 0) {
     let bi = -1, bc = 0;
@@ -131,19 +134,25 @@ export function allocate(rawLines: Line[], candidates: Candidate[], maxExpansion
   const t0 = performance.now();
   const lines = mergeLines(rawLines);
 
-  const shortSkus = lines
-    .filter((l) => candidates.reduce((s, c) => s + (c.sellable[l.sku] ?? 0), 0) < l.qty)
-    .map((l) => l.sku);
+  // One pass over what each node actually holds (a few SKUs), not over nodes x cart lines:
+  // per-SKU candidate lists (nearest first), the units on offer, and the nodes worth considering.
+  const sorted = [...candidates].sort((a, b) => a.distKm - b.distKm || cmp(a.nodeId, b.nodeId));
+  const bySku = new Map<string, Candidate[]>(lines.map((l) => [l.sku, []]));
+  const offered = new Map<string, number>(lines.map((l) => [l.sku, 0]));
+  const useful: Candidate[] = [];
+  for (const c of sorted) {
+    let any = false;
+    for (const sku in c.sellable) {
+      const list = bySku.get(sku);
+      if (!list || !(c.sellable[sku] > 0)) continue;
+      list.push(c); offered.set(sku, offered.get(sku)! + c.sellable[sku]); any = true;
+    }
+    if (any) useful.push(c);
+  }
+  const shortSkus = lines.filter((l) => offered.get(l.sku)! < l.qty).map((l) => l.sku);
   if (shortSkus.length) {
     return { feasible: false, plan: null, greedy: null, optimal: true, expansions: 0, stoppedBy: null, elapsedMs: performance.now() - t0, shortSkus };
   }
-
-  const useful = candidates
-    .filter((c) => lines.some((l) => (c.sellable[l.sku] ?? 0) > 0))
-    .sort((a, b) => a.distKm - b.distKm || cmp(a.nodeId, b.nodeId));
-
-  // per-SKU candidate lists, so a search step looks only at the nodes that stock that SKU
-  const bySku = new Map(lines.map((l) => [l.sku, useful.filter((c) => (c.sellable[l.sku] ?? 0) > 0)]));
 
   const greedy = greedyAllocate(lines, useful);
   // the bound starts from the better of the two greedy plans; `greedy` stays the baseline we report against

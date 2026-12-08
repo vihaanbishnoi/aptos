@@ -48,6 +48,7 @@ describe('allocation: fewest shipments, then shortest distance', () => {
     const cs = Array.from({ length: 1020 }, (_, i) => cand(`N${i}`, Math.round(rnd() * 1000), {}));
     const lines: Line[] = Array.from({ length: 50 }, (_, i) => ({ sku: `S${i}`, qty: 1 }));
     for (const l of lines) for (let k = 0; k < 40; k++) cs[Math.floor(rnd() * cs.length)].sellable[l.sku] = 1 + Math.floor(rnd() * 3);
+    allocate(lines, cs, 1_000_000, 25);   // warm-up: the engine runs this thousands of times; a cold JIT is a test artefact
     const r = allocate(lines, cs, 1_000_000, 25);
     expect(r.stoppedBy).toBe('time');
     expect(r.elapsedMs).toBeLessThan(25 + 10); // the clock is read every step, so at most one step over

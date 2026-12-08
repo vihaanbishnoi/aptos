@@ -53,7 +53,7 @@ To see it hold ten times in a row, with the payment provider frozen in every thi
 ## 5. The tests behind it
 
 ```bash
-docker compose run --rm tests
+docker compose run --build --rm tests
 ```
 
 There are 58 tests:

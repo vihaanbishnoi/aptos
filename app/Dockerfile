@@ -6,7 +6,7 @@ COPY tsconfig.json ./
 COPY src ./src
 RUN npx tsc -p tsconfig.json && cp src/schema.sql dist/src/schema.sql
 
-# `docker compose run --rm tests` runs the hard-core test suite against the compose Postgres
+# `docker compose run --build --rm tests` runs the hard-core test suite against the compose Postgres
 FROM build AS test
 COPY vitest.config.ts ./
 COPY test ./test
