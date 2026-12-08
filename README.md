@@ -48,7 +48,7 @@ Open it while `chaos.sh` runs to watch the engine work. Use **Place a test order
 ## Prove it works
 
 ```bash
-# 1. Hard-core test suite (concurrency, money, ordering, crash recovery): 21 tests
+# 1. Hard-core test suite (concurrency, money, ordering, crash recovery, savings): 23 tests
 docker compose run --rm tests
 
 # 2. Definition-of-done run: 5,000 checkouts on both replicas, kill -9 api1 mid-run,

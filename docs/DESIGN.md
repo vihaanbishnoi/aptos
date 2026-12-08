@@ -5,7 +5,7 @@
 | # | Hard problem | Decision in one line |
 |---|---|---|
 | H1 | Zero oversell across 2 replicas, no global lock | Every unit change is a **conditional row update on one `(sku, node)` row**, guarded by a DB `CHECK` constraint. Contention is per row, never per table. |
-| H2 | Payment timeout is neither success nor failure | An explicit `PAYMENT_UNKNOWN` saga state. Stock stays held. A reconciler **queries the provider by idempotency key** until it gets a definite answer. |
+| H2 | Payment timeout is neither success nor failure | An explicit `PAYMENT_UNKNOWN` saga state. Stock stays held. A reconciler **asks the provider to cancel the charge by idempotency key**. The answer is definite either way: already charged (continue), or cancelled, and a cancelled key can never be charged later. |
 | H3 | Allocation is set cover; greedy splits shipments | **Branch-and-bound** over nodes: minimise (shipments, total km) lexicographically, with a hard node-expansion budget. Greedy is the fallback and the baseline. |
 | H4 | Saga recovery after `kill -9` | Saga state lives in `orders` (write-ahead, before each side effect) with a **lease**. A recovery worker on *every* replica claims expired leases (`FOR UPDATE SKIP LOCKED`) and resumes from the persisted state. |
 
@@ -40,7 +40,8 @@ The replicas share nothing in memory. All coordination happens in Postgres: row 
 - `reservations(id, status HELD|CHECKOUT|CONSUMED|RELEASED|EXPIRED, expires_at)` and `reservation_lines(reservation_id, sku, node_id, qty)`.
   - A hold is placed **at the node level**. The optimizer picks the nodes when the hold is taken.
 - `orders(id, reservation_id, idem_key, state, amount, lease_owner, lease_until, attempts, history jsonb)`: the persisted saga.
-- `allocations(order_id, sku, node_id, qty)` and `allocation_explanations(order_id, plan jsonb)`.
+- `allocations(order_id, sku, node_id, qty)`.
+- The allocation explanation (the chosen plan, the greedy plan, search statistics) is stored as `reservations.plan jsonb` when the hold is taken.
 - `idempotency(key, route, request_hash, state IN_PROGRESS|DONE, status_code, body)`.
 
 ## 4. Consistency model
@@ -58,9 +59,9 @@ The replicas share nothing in memory. All coordination happens in Postgres: row 
 ## 5. Checkout saga
 
 ```
-CREATED ─confirm reservation─▶ RESERVATION_CONFIRMED ─▶ PAYMENT_PENDING ─charge─┬─ok──────▶ PAID ─allocate─▶ CONFIRMED (201)
+request ─confirm reservation─▶ RESERVATION_CONFIRMED ─▶ PAYMENT_PENDING ─charge─┬─ok──────▶ PAID ─allocate─▶ CONFIRMED (201)
    │ hold expired/missing                                                      ├─declined▶ PAYMENT_DECLINED (402) + release
-   └────────▶ FAILED_EXPIRED (410)                                             └─timeout─▶ PAYMENT_UNKNOWN (202) ─reconcile─┬─charged────▶ PAID ▶ …
+   └────────▶ 410, no order created                                            └─timeout─▶ PAYMENT_UNKNOWN (202) ─reconcile─┬─charged────▶ PAID ▶ …
                                                                                                                             └─not charged▶ PAYMENT_FAILED + release
 ```
 
@@ -77,8 +78,8 @@ CREATED ─confirm reservation─▶ RESERVATION_CONFIRMED ─▶ PAYMENT_PENDIN
 | Two shoppers, last unit, two replicas | Both conditional updates hit the same row. Postgres serialises them, one updates 1 row, the other 0 → `409`. |
 | Cart abandoned | The sweeper on each replica runs every 1 s and releases `HELD` reservations past `expires_at` (DB clock). It uses `SKIP LOCKED`, so the two replicas never double-release. |
 | Payment declined | Release the hold → `PAYMENT_DECLINED`. Stock returns to its exact prior level. |
-| Payment timeout | `PAYMENT_UNKNOWN`. Stock stays held, and the hold is not subject to expiry. The reconciler calls `GET /charges/{orderId}`: charged → continue to allocate, declined or not found → release and fail. The provider charge is idempotent on the order id, so a retry can never double charge. |
-| `kill -9` mid-checkout | The lease (15 s) expires. Any replica's recovery loop claims the order and resumes from its persisted state, re-querying payment if the state is `PAYMENT_PENDING`. |
+| Payment timeout | `PAYMENT_UNKNOWN`. Stock stays held, and the hold is not subject to expiry. The reconciler calls `POST /charges/{orderId}/cancel`. If the provider already charged, it answers `charged` → continue to allocate. Otherwise it records a cancellation for that key and answers `cancelled` → release and fail. A charge that was still in flight can then never land. If the provider cannot be reached, the order stays `PAYMENT_UNKNOWN` and is retried with backoff. The charge itself is idempotent on the order id, so a retry can never double charge. |
+| `kill -9` mid-checkout | The lease (15 s) expires. Any replica's recovery loop claims the order and resumes from its persisted state, re-sending the charge if the state is `PAYMENT_PENDING`. The provider is idempotent on the order id, so this either returns the original result or charges once. |
 | `kill -9` mid-reservation | The single transaction rolls back. Nothing is leaked. |
 | Replay while the first call is running | Reservations block on the unique index. Checkout polls the stored response, up to 30 s. |
 | Same key, different body | `422 IDEMPOTENCY_KEY_REUSED`. |
@@ -86,7 +87,7 @@ CREATED ─confirm reservation─▶ RESERVATION_CONFIRMED ─▶ PAYMENT_PENDIN
 
 ## 7. Allocation (H3)
 
-- **Goal:** cover every line from nodes with `sellable >= 0`, minimising `(number of distinct nodes, Σ distance of nodes used)`.
+- **Goal:** cover every line from nodes with enough sellable units (`initial - reserved - sold - safety`), minimising `(number of distinct nodes, Σ distance of nodes used)`.
 - **Search:** depth-first branch-and-bound.
   - Branch on the uncovered line with the fewest candidate nodes.
   - Try candidates in order of most remaining lines covered, then nearest.
@@ -100,7 +101,7 @@ CREATED ─confirm reservation─▶ RESERVATION_CONFIRMED ─▶ PAYMENT_PENDIN
 
 ## 8. Deliberately left out (and the remaining risk)
 
-- **No real refunds.** They are not needed by the design (§4). If a provider ever charged after we declared `PAYMENT_FAILED`, it would need manual reconciliation, which the checker reports.
+- **No real refunds.** They are not needed: stock is pinned before payment (§4), and cancel-by-key stops a late charge from landing after `PAYMENT_FAILED`. A provider without a cancel-by-key API would need a refund path. The checker would report any charged-but-failed order.
 - **Single Postgres, no HA.** A real deployment would use a managed primary with a synchronous replica.
 - **No SKU-level sharding of hot rows.** Stock is already split by node (205 rows per SKU), which spreads the flash-sale contention.
 - **No auth, multi-currency or tax.**

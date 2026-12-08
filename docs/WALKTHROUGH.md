@@ -59,7 +59,7 @@ There are 23 tests:
 - The last-unit race.
 - Declined, unknown-then-charged and unknown-then-not-charged payments.
 - Idempotent replays.
-- Crash recovery from every saga state.
+- Crash recovery after payment, and after a charge was sent but before its result was saved.
 - Lease fencing.
 - A property test of the allocator against an exhaustive search.
 
