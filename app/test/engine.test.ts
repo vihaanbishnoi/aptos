@@ -1,9 +1,9 @@
-import { describe, it, expect, beforeAll, beforeEach, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, beforeEach, afterAll, afterEach } from 'vitest';
 import { setupDb, reset, fixture, stockRow, FakePayment } from './helpers.js';
 import type { Db } from '../src/db.js';
 import { withTx } from '../src/db.js';
 import { reserve } from '../src/inventory/reserve.js';
-import { checkout, drive } from '../src/checkout/saga.js';
+import { checkout, drive, renewLease } from '../src/checkout/saga.js';
 import { sweepExpired, recoverSagas } from '../src/workers.js';
 import { config } from '../src/config.js';
 
@@ -203,6 +203,45 @@ describe('crash recovery (kill -9 simulated by abandoning a lease)', () => {
     for (const id of ids) expect(await orderState(a, id)).toBe('CONFIRMED');
     expect(await stockRow(a, 'A', 'W1')).toMatchObject({ reserved: 0, sold: 4 });
     expect((await a.query('SELECT sum(qty)::int s FROM allocations')).rows[0].s).toBe(4);
+  });
+
+  describe('short leases with renewal', () => {
+    const saved = { lease: config.leaseSeconds, renew: config.leaseRenewMs };
+    beforeEach(() => { config.leaseSeconds = 1; config.leaseRenewMs = 200; });
+    afterEach(() => { config.leaseSeconds = saved.lease; config.leaseRenewMs = saved.renew; });
+    const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+    it('a slow payment longer than the lease is not taken over while its replica is alive', async () => {
+      pay.delayMs = 2500; // 2.5 lease lengths
+      const body = { lines: [{ sku: 'A', qty: 1 }], destination: dest };
+      let stolen = 0, polling = true;
+      const thief = (async () => { while (polling) { stolen += await recoverSagas(b, pay, 'api2'); await sleep(150); } })();
+      const res = await checkout(a, pay, 'slow-1', body);
+      polling = false; await thief;
+      expect(res.statusCode).toBe(201);
+      expect(stolen).toBe(0);
+      expect(pay.chargeCalls).toBe(1);
+      const { rows } = await a.query(`SELECT history FROM orders`);
+      expect(new Set(rows[0].history.map((h: any) => h.by)).size).toBe(1); // one replica did every step
+    });
+
+    it('a crashed replica stops renewing, and its order is resumed within about one lease', async () => {
+      const id = await orphanAt('PAID');
+      await a.query(`UPDATE orders SET lease_until = now() + interval '1 second'`); // as a 1 s lease would leave it
+      const t0 = Date.now();
+      while ((await recoverSagas(b, pay, 'api2')) === 0) await sleep(100);
+      const waited = Date.now() - t0;
+      expect(await orderState(a, id)).toBe('CONFIRMED');
+      expect(waited).toBeLessThan(1600);
+    });
+
+    it('only the owner can renew, and only while the order is open', async () => {
+      const id = await orphanAt('PAID');
+      expect(await renewLease(a, id, 'api1-dead')).toBe(true);
+      expect(await renewLease(a, id, 'api2')).toBe(false);
+      await a.query(`UPDATE orders SET state='CONFIRMED'`);
+      expect(await renewLease(a, id, 'api1-dead')).toBe(false);
+    });
   });
 
   it('a replica that lost its lease cannot advance the saga (fencing)', async () => {

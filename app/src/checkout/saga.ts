@@ -146,11 +146,36 @@ async function parkUnknown(db: Db, id: string, owner: string, attempts: number) 
 }
 
 /**
+ * Push this order's lease forward, only if this replica still owns it and the
+ * order is still open. A replica that lost the lease renews nothing.
+ */
+export async function renewLease(db: Db, id: string, owner: string): Promise<boolean> {
+  const r = await db.query(
+    `UPDATE orders SET lease_until = now() + make_interval(secs => $3)
+      WHERE id=$1 AND lease_owner=$2 AND state = ANY($4)`,
+    [id, owner, config.leaseSeconds, OPEN_STATES]);
+  return r.rowCount === 1;
+}
+
+/**
  * Drive one order forward from whatever state is persisted.
  * Used both in-process right after POST /checkout and by the recovery worker
  * after a crash. Every step is safe to repeat.
  */
 export async function drive(db: Db, pay: PaymentProvider, id: string, owner: string): Promise<void> {
+  // Heartbeat: a step can take longer than the lease (a slow payment call), so
+  // keep renewing while we work. If this process dies, the renewals stop and
+  // another replica takes over within leaseSeconds. Correctness never depends
+  // on this: every write below is fenced by lease_owner.
+  const beat = setInterval(() => { renewLease(db, id, owner).catch(() => {}); }, config.leaseRenewMs);
+  try {
+    await driveSteps(db, pay, id, owner);
+  } finally {
+    clearInterval(beat);
+  }
+}
+
+async function driveSteps(db: Db, pay: PaymentProvider, id: string, owner: string): Promise<void> {
   for (let step = 0; step < 10; step++) {
     const { rows } = await db.query('SELECT state, amount_minor, lease_owner, attempts FROM orders WHERE id=$1', [id]);
     const o = rows[0];
