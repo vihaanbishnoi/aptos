@@ -19,13 +19,28 @@ docker compose up --build
 
 | What | Where |
 |---|---|
-| Dashboard (live map, unit equation, order inspector) | http://localhost:8080 |
+| Dashboard (live figures, allocation map, order inspector) | http://localhost:8080 |
 | API through the load balancer (round robin over both replicas) | http://localhost:8080/api/… |
 | Replica 1 / replica 2, directly | http://localhost:3001 · http://localhost:3002 |
 | Mock payment provider (harness) | http://localhost:4000/ledger |
 | Postgres | `localhost:55432`, user/password `app`/`app`, db `inventory` |
 
 On first start, the `seed` service loads 5 warehouses, 200 stores and 50 scarce SKUs (1,184 units, of which 403 are store safety stock). It never wipes a database that already has data.
+
+### The dashboard
+
+Open it while `chaos.sh` runs to watch the engine work. Use **Place a test order** or **Send 25 orders** to drive it by hand.
+
+- **Overview:**
+  - Confirmed orders, revenue, units sold and shipments per order.
+  - The stock-integrity check (`GET /invariants`, recomputed every 3 s).
+  - A map of the latest allocation: the customer, the nodes chosen, and any extra node greedy would have used.
+  - The unit equation `sold + held + available = initial`.
+  - Order outcomes.
+- **Orders:** filter by outcome and open any order. Its sheet shows how far the checkout saga got, which replica ran each step, and why those nodes were chosen.
+- **Inventory:** stock per SKU, split into sold, held, sellable online and safety stock.
+- **Network:** every warehouse and store, sized by sellable stock. Nodes flash as new orders ship from them.
+- The top bar shows whether each replica is up. Kill one, and its badge turns red until it is back.
 
 ## Prove it works
 
@@ -51,9 +66,9 @@ docker compose run --rm harness npx tsx src/check.ts --wait 380 # wait until qui
 
 | Check | Result |
 |---|---|
-| 5,000 shoppers, 250 in flight, `kill -9 api1` after 6 s | All invariants hold. `sold + reserved + available = initial` on all 10,250 (sku, node) rows. No node below safety stock. Charged money = confirmed order value. |
+| 5,000 shoppers, 250 in flight, `kill -9 api1` with 130 checkouts in flight | All invariants hold. `sold + reserved + available = initial` on all 10,250 (sku, node) rows. No node below safety stock. Charged money = confirmed order value (363 orders). 57 checkouts started on the killed replica were finished by the other one; clients retried 2,359 times with the same keys. |
 | Replay of 500 random idempotency keys on the other replica | 500 / 500 byte-identical responses, no new orders |
-| After the hold TTL with no API calls | Reserved stock = 0, no saga left open |
+| After the hold TTL with no API calls | Reserved stock 127 → 0 within 286 s, no saga left open |
 | Last-unit race on two replicas | Exactly one `201`, the other `409 OUT_OF_STOCK` |
 | Split-shipment rate, realistic carts (2,000) | Greedy **92.2%** → branch-and-bound **40.8%**, avg shipments 2.61 → 1.42 |
 | Split-shipment rate, trap set (2,000) | Greedy **87.5%** → branch-and-bound **0.0%** |
