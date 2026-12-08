@@ -5,6 +5,7 @@
 #
 #   ./chaos.sh                 # full run (waits up to 6 min for quiescence)
 #   SKIP_WAIT=1 ./chaos.sh     # skip the 6 minute wait
+#   CONCURRENCY=5000 ./chaos.sh  # all 5,000 checkouts in flight at once (default 250 shoppers)
 #   VICTIM=api2 ./chaos.sh     # kill the other replica
 #   VICTIM=payment ./chaos.sh  # freeze the payment provider for 8 s instead (a hung provider:
 #                              # every call times out, then must be reconciled)
@@ -21,7 +22,7 @@ $H src/seed.ts --force >/dev/null
 curl -s -XPOST localhost:4000/reset >/dev/null
 
 echo "▶ starting load: $N checkouts across api1 + api2"
-$H src/load.ts --n "$N" --concurrency 250 --replay 500 &
+$H src/load.ts --n "$N" --concurrency "${CONCURRENCY:-250}" --replay 500 &
 LOAD=$!
 
 # Kill only once checkouts are actually in flight (a fixed sleep can miss a fast run).

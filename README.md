@@ -105,18 +105,20 @@ docker compose run --rm harness npx tsx src/check.ts --wait 380 # wait until qui
   - every stored response matches its order, and every "why this node" statement is true of its hold.
   - The checker is itself tested: `check-selftest.ts` corrupts the records 10 ways and requires it to catch each.
 - **After run 10, with no API calls, reserved stock returned to 0** and no saga was left open.
-- **Checkout p99 during a kill** was 18.9 s with the original 15 s lease. It is now 1.8–6.7 s (median 2.7 s) with a 4 s lease renewed every second, and with stock rows written last. The rest of the p99 is clients backing off before retrying on the other replica.
+- **Checkout p99 during a kill** was 18.9 s with the original 15 s lease. It is now 1.8–6.7 s (median 2.9 s over the seven kill runs above) with a 4 s lease renewed every second, and with stock rows written last. The rest of the p99 is clients backing off before retrying on the other replica.
+- **Recovery time.** `check.ts` prints, for each saga the killed replica had started, how long after that replica's last recorded step the other one took over. On the final code, one `./harness/chaos.sh` run: 13 sagas, taken over 4.3–5.2 s later (median 4.9 s), which is the 4 s lease plus the 1 s recovery loop; 5,000 checkouts at 730 req/s, p50 223 ms, p95 598 ms, p99 1.86 s.
+- **All 5,000 checkouts in flight at once** (`CONCURRENCY=5000 ./harness/chaos.sh`): every invariant held, every request was answered and 500 / 500 replays were identical. It slows down rather than breaks: 389 req/s, p50 3.2 s, p95 5.5 s, p99 17.2 s. 115 sagas changed replica, 1.0–17.0 s after the first one's last recorded step (median 11.3 s). A gap under 3 s cannot come from a crash: lease renewals had fallen behind under the overload, a live owner's lease lapsed, and the new claim's token fenced the old owner out (see Known limits).
 
 **Same load at retailer scale** (`./harness/scale.sh`, 3,000 shoppers, payment timeouts off). Only the size of the network and catalogue changes:
 
-| | 205 nodes × 50 SKUs (2k stock rows) | 1,020 nodes × 20,000 SKUs (1M stock rows) |
+| | 205 nodes × 50 SKUs (2,079 stock rows) | 1,020 nodes × 20,000 SKUs (1,000,141 stock rows) |
 |---|---|---|
-| 50 shoppers in flight | 520 req/s · p50 106 ms · p95 357 ms | 511 req/s · p50 113 ms · p95 241 ms |
-| 250 shoppers in flight | 717 req/s · p50 523 ms · p95 1.07 s | 473 req/s · p50 744 ms · p95 1.44 s |
-| Per-cart stock read | | 0.4 ms (primary-key index scan) |
+| 50 shoppers in flight | 1,420 req/s · p50 36 ms · p95 93 ms · 1,450 confirmed | 654 req/s · p50 73 ms · p95 183 ms · 2,554 confirmed |
+| 250 shoppers in flight | 1,302 req/s · p50 243 ms · p95 579 ms · 1,461 confirmed | 713 req/s · p50 471 ms · p95 867 ms · 2,564 confirmed |
+| Per-cart stock read | | 0.43 ms (primary-key index scan; `scale.sh` prints the `EXPLAIN ANALYZE`) |
 
-- **The large catalogue does not slow the engine down.** It also completed about 60% more real checkouts, because nothing sold out.
-- **At 250 in flight both sizes queue** on this laptop's 60 database connections. That is the point to add replicas, which share nothing.
+- **Compare confirmed checkouts, not raw req/s.** On the small network stock runs out, and 43% of checkouts end in a cheap `409`, which flatters its req/s and latency. Counting confirmed checkouts per second of run, the large network is 19% slower at 50 in flight (308 vs 382) and 5% slower at 250 (337 vs 356), with 1,000,141 rows instead of 2,079. It also completed 76% more real checkouts, because nothing sold out.
+- **At 250 in flight both sizes queue** on this laptop's 60 database connections: p50 latency rises 6–7× while throughput stays flat. That is the point to add replicas, which share nothing.
 
 **Other checks:**
 
@@ -182,14 +184,15 @@ The aim was to make it fail. What it found was fixed, and each fix has a test th
 
 **Hot SKU** (`./harness/hot-sku.sh`: 3,000 requests, 64 shoppers, 90% of carts want one SKU stocked at one node; fresh seed per run, payment pinned to "charged", median [min–max] of 5 interleaved runs):
 
-| | Before | Stock rows written last | + locked last attempt |
-|---|---|---|---|
-| Holds, 90% on one hot row | 323 req/s [216–372] · p95 915 ms · p99 2.24 s · 49.6 waiting on the row | **525 req/s** [383–1,174] · p95 496 ms · p99 1.26 s · 45.0 | **460 req/s** [263–497] · p95 598 ms · p99 1.82 s · 44.2 |
-| Holds, no hot SKU (control) | 593 req/s [265–680] · p99 0.33 s · 1.1 | 733 req/s [641–1,306] · p99 0.25 s · 0.2 | |
-| Holds, hot SKU at 8 nodes | 520 req/s · p99 1.28 s · 39.1 | 607 req/s · p99 0.42 s · 19.2 | |
-| Checkouts, 90% on one hot row | 153 req/s [97–193] · p99 4.03 s · 49.8 | 208 req/s [166–447] · p99 2.55 s · 43.5 | 168 req/s [105–226] · p99 3.27 s · 43.5 |
-| Scarce: hot SKU at 4 nodes, demand 3× the stock | 647 req/s · **false "sold out": 0–2 a run** | 589 req/s · 0–1 a run | 781 req/s · **0 in every run** |
+| | Before | Stock rows written last | + locked last attempt | Final code, later batch |
+|---|---|---|---|---|
+| Holds, 90% on one hot row | 323 req/s [216–372] · p95 915 ms · p99 2.24 s · 49.6 waiting on the row | **525 req/s** [383–1,174] · p95 496 ms · p99 1.26 s · 45.0 | **460 req/s** [263–497] · p95 598 ms · p99 1.82 s · 44.2 | 1,250 req/s [1,005–1,507] · p95 210 ms · p99 451 ms · 43.4 |
+| Holds, no hot SKU (control) | 593 req/s [265–680] · p99 0.33 s · 1.1 | 733 req/s [641–1,306] · p99 0.25 s · 0.2 | | 1,941 req/s [1,602–2,082] · p99 135 ms · 0.2 |
+| Holds, hot SKU at 8 nodes | 520 req/s · p99 1.28 s · 39.1 | 607 req/s · p99 0.42 s · 19.2 | | |
+| Checkouts, 90% on one hot row | 153 req/s [97–193] · p99 4.03 s · 49.8 | 208 req/s [166–447] · p99 2.55 s · 43.5 | 168 req/s [105–226] · p99 3.27 s · 43.5 | 456 req/s [300–589] · p99 1.33 s · 43.7 |
+| Scarce: hot SKU at 4 nodes, demand 3× the stock | 647 req/s · **false "sold out": 0–2 a run** | 589 req/s · 0–1 a run | 781 req/s · **0 in every run** | 2,110 req/s · **0 in every run** |
 
+- **Compare within a column's batch, not across batches.** The last column is the final code measured in a later batch (`LABEL=final R=5`, configs `hold:0.9:1:0 hold:0.9:4:900 checkout:0.9:1:0 hold:0:1:0`). Its no-hot control rose 2.6× as well, and the scale run's 50-in-flight figure rose similarly (520 → 1,420 req/s), so the rise is not specific to the hold path and its absolute numbers are not an improvement over the earlier columns. Its cause (machine state, a fresh no-cache stack, or the allocator change in between) was not isolated. Against its own control, hot-row holds ran at 64% of the no-hot rate, against 54% before the change.
 - **What it shows, without overstating it.** Holds on the hot row got 42–63% faster and p95 fell by a third to a half, in two separate batches. Checkouts improved 10–36%, within this laptop's run-to-run noise, so that is not shown. Part of the gain is fewer round trips, which also helped the control. No transaction was rolled back and no deadlock occurred in any run.
 - **Per-SKU queueing was not built.** It cannot raise a row's ceiling (one holder at a time, held until commit); it would only keep the waiting requests from holding database connections. The 8-node run bounds what spreading the row can give. Sub-counters stay on the list below.
 
@@ -288,6 +291,8 @@ cd app && npm i && npm test && npm run dev
 - **`PAYMENT_UNKNOWN` has no automatic deadline.** If the provider stays unreachable, the stock stays held (releasing it without an answer could sell units that were paid for). The backlog is in `GET /stats` and each replica logs a warning once the oldest is more than 120 s old.
 - **Hot rows.** A SKU stocked at one node is one row, and every hold of it waits for that row's lock. Writing stock rows last shortened the wait, but under the 90% skew 44 of 60 connections still wait on the row; what is left is mostly the commit itself. Stocking the SKU at 8 nodes halves the waiters but does not remove them, because the allocator sends most carts to the same best-placed nodes. Sub-counters per row are the next step (below).
 - **Very large carts are not always solved optimally.** The search stops after 25 ms with its best plan (`optimal: false` in the explanation), and that plan can depend on machine speed. On the seeded network that happened to 12.5% of 20–50-line carts with 1–2 units a line; those plans are still never worse than either greedy plan, and the explanation says the search was cut short.
+- **The first request through nginx after a kill can get a `504`.** nginx re-resolves the dead container within about 5 s; until then a new connection to it can time out (1 s) instead of being refused, and the retry on the other replica can miss nginx's own deadline. A client that retries with the same idempotency key loses nothing and doubles nothing. The load harness calls the replicas directly, so its runs do not exercise this path; the dashboard does.
+- **Under heavy overload, lease renewals fall behind.** With 5,000 checkouts in flight, some sagas changed replica while their owner was still alive. The lease token fenced every stale writer (all invariants held), but each such handoff adds latency. Renewals wait for a connection from the same pool as requests (`app/src/checkout/saga.ts`); a dedicated connection for them is the likely fix, not yet tried.
 - **Idempotency keys are kept forever.** A real deployment would expire them after a retention window (for example 24 h).
 - **Distance is straight-line km on a grid,** not road distance or carrier cost.
 - **No auth, tax or multi-currency.**

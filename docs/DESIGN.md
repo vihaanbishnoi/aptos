@@ -54,18 +54,19 @@ Undo: confirming the hold (`HELD → CHECKOUT`, which stops expiry) is undone by
 | Last unit, two replicas | Both updates hit one row; Postgres serialises them: one `201`, one `409`. |
 | Cart abandoned | Each replica's sweeper (1 s) releases `HELD` holds past `expires_at` on the DB clock, under `SKIP LOCKED`. |
 | Payment declined | Release the hold, `PAYMENT_DECLINED`; stock returns to its prior level. |
-| Payment timeout or provider hang | `PAYMENT_UNKNOWN`, stock held. Reconcile cancels by key about 1 s later, with backoff while the provider is unreachable (chaos: provider frozen 8 s). **Trade-off:** a slow but healthy charge is cancelled and the sale lost, for a fast, definite answer. **No deadline:** releasing without an answer could sell paid-for units, so the backlog's age is in `/stats` and alerts after 120 s. |
-| `kill -9` mid-checkout | Renewals stop; within 4 s another replica (or the restarted one) claims it with a new token and resumes. A re-sent charge is safe: idempotent on the order id. |
+| Payment timeout or provider hang | `PAYMENT_UNKNOWN`, stock held. Reconcile cancels by key about 1 s later, with backoff while the provider is unreachable. **Trade-off:** a slow but healthy charge is cancelled and the sale lost, for a fast, definite answer. **No deadline:** releasing without an answer could sell paid-for units, so the backlog's age is in `/stats` and alerts after 120 s. |
+| `kill -9` mid-checkout | Renewals stop; about 5 s later (measured 4.3–5.2 s) another replica (or the restarted one) claims it with a new token and resumes. A re-sent charge is safe: idempotent on the order id. |
 | `kill -9` mid-reservation | One transaction: it rolls back, nothing leaks. |
 | Huge cart | The allocator stops at 25 ms, so it cannot stall the event loop that renews leases. |
 
 ## 7. Allocation
 
 - **Objective:** fewest nodes, then least total km, then node ids; only units above safety stock count. **Search:** depth-first; branch on the uncovered line with the fewest candidate nodes, most-covering nodes first; prune a branch that needs more nodes than the best plan, or as many with more km. The better of nearest-per-line and set-cover greedy seeds the bound.
-- **Cost:** ≤ 20,000 steps or 25 ms. 2–4 line carts p99 0.08 ms; 20–50 lines p50 1.5 ms, 12.5% stop at the budget (`optimal: false`). Candidate read: a primary-key range scan (0.4 ms on 1M rows).
+- **Cost:** ≤ 20,000 steps or 25 ms. 2–4 line carts p99 0.08 ms; 20–50 lines p50 1.5 ms, 12.5% stop at the budget (`optimal: false`). Candidate read: a primary-key range scan (0.43 ms on 1M rows).
 - **Checked** against brute force on 8,000+ carts: optimal whenever the search finishes, every explanation true. Split shipments 92% → 41% (realistic carts), 88% → 0% (traps); live: 11–13% fewer parcels, more km.
 
-## 8. Left out on purpose, and the remaining risk
+## 8. Assumptions, what is left out, and the remaining risk
 
-- **Hot-SKU sub-counters.** 90% of shoppers on one row: holds 323 → 460–525 req/s once stock is written last; 44 of 60 connections still wait on its commit.
-- **Refunds** (the provider cancels by key), **Postgres HA** (down: `503` + `Retry-After`), checkout re-optimising, auth, tax.
+- **Assumed:** one Postgres primary, whose clock times expiry and leases (replica skew is harmless); a provider idempotent on the order id that cancels by key; clients retry with the same key; 5 min holds.
+- **Hot-SKU sub-counters:** with 90% of carts on one row, 44 of 60 connections still wait on its commit.
+- **Refunds**, **Postgres HA** (down: `503` + `Retry-After`), checkout re-optimising, auth, tax.

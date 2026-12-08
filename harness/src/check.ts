@@ -185,7 +185,17 @@ async function run(quiescent: boolean): Promise<Check[]> {
 
     const handed = await q(`SELECT count(*)::int n FROM orders
       WHERE jsonb_array_length(history) > 1 AND history->0->>'by' <> history->-1->>'by'`);
-    console.log(c.dim(`sagas finished by a different replica than the one that started them: ${handed[0].n}`));
+    // takeover delay: from the last step the first replica wrote to the first step another replica wrote
+    const takeover = await q(`
+      WITH h AS (SELECT o.id, (e->>'at')::timestamptz AS at, e->>'by' AS by, o.history->0->>'by' AS first_by
+                   FROM orders o, jsonb_array_elements(o.history) e WHERE o.history->0->>'by' <> o.history->-1->>'by'),
+           t AS (SELECT id, extract(epoch FROM min(at) FILTER (WHERE by <> first_by) - max(at) FILTER (WHERE by = first_by)) AS s
+                   FROM h GROUP BY id)
+      SELECT round(min(s)::numeric, 1) AS lo, round((percentile_cont(0.5) WITHIN GROUP (ORDER BY s))::numeric, 1) AS mid,
+             round(max(s)::numeric, 1) AS hi FROM t WHERE s > 0`);
+    const tk = takeover[0];
+    console.log(c.dim(`sagas finished by a different replica than the one that started them: ${handed[0].n}`
+      + (tk?.mid != null ? ` (taken over ${tk.lo}-${tk.hi} s after the first replica's last step, median ${tk.mid} s)` : '')));
     const summary = await q(`SELECT state, count(*)::int n FROM orders GROUP BY 1 ORDER BY 1`);
     const units = await q(`SELECT sum(initial)::int initial, sum(reserved)::int reserved, sum(sold)::int sold, sum(safety)::int safety FROM stock`);
     console.log(c.dim(`orders: ${summary.map((s) => `${s.state}=${s.n}`).join(' ')}`));

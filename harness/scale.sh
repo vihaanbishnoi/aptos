@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Does the engine slow down as the data grows? Same shoppers, same carts, same
 # amount of stock per SKU; only the size of the network and catalogue changes:
-#   small: 205 nodes x 50 SKUs      (~ 2,500 stock rows)
+#   small: 205 nodes x 50 SKUs      (~ 2,100 stock rows)
 #   large: 1,020 nodes x 20,000 SKUs (~ 1,000,000 stock rows)
 # Each is run with 50 and with 250 shoppers in flight. Payment timeouts are
 # switched off here (the chaos run covers them) so the numbers show the engine.
