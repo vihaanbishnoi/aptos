@@ -1,5 +1,7 @@
 # P1 — Omnichannel inventory reservation & allocation
 
+[![CI](https://github.com/vihaanbishnoi/aptos/actions/workflows/ci.yml/badge.svg)](https://github.com/vihaanbishnoi/aptos/actions/workflows/ci.yml) Every push runs the type checks, the 26 tests against Postgres, and the kill -9 chaos run.
+
 This is a reservation, checkout and allocation engine for a flash sale on scarce stock. It runs as two replicas behind a load balancer. All coordination between them goes through Postgres: row-level guarded updates, unique keys and leases.
 
 - It never oversells, including across replicas.
@@ -48,7 +50,7 @@ Open it while `chaos.sh` runs to watch the engine work. Use **Place a test order
 ## Prove it works
 
 ```bash
-# 1. Hard-core test suite (concurrency, money, ordering, crash recovery, savings): 23 tests
+# 1. Hard-core test suite (concurrency, money, ordering, crash recovery, savings): 26 tests
 docker compose run --rm tests
 
 # 2. Definition-of-done run: 5,000 checkouts on both replicas, kill -9 api1 mid-run,
