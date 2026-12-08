@@ -55,8 +55,9 @@ export async function checkout(db: Db, pay: PaymentProvider, key: string, body: 
         [body.reservation_id]);
       const r = rows[0];
       if (!r) return fail(err(404, 'RESERVATION_NOT_FOUND'));
+      // expired is 410 whether or not the sweeper has run yet; any other non-HELD status is 409
+      if (r.status === 'EXPIRED' || (r.status === 'HELD' && !r.live)) return fail(err(410, 'RESERVATION_EXPIRED'));
       if (r.status !== 'HELD') return fail(err(409, 'RESERVATION_NOT_HELD', { reservation_status: r.status }));
-      if (!r.live) return fail(err(410, 'RESERVATION_EXPIRED'));
       await tx.query(`UPDATE reservations SET status='CHECKOUT' WHERE id=$1`, [r.id]);
       reservationId = r.id; amount = Number(r.amount_minor);
     } else {

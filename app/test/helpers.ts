@@ -53,23 +53,34 @@ export class FakePayment implements PaymentProvider {
   delayMs = 0;
   reconcileAnswer: 'auto' | 'unknown' = 'auto';
 
+  /** 'unknown' charges still in flight at the provider: they land later (landLate) unless cancelled first */
+  inFlight = new Map<string, number>();
+  unknownLandsLate = false;
+
   async charge(key: string, amount: number): Promise<ChargeResult> {
     this.chargeCalls++;
     if (this.delayMs) await new Promise((r) => setTimeout(r, this.delayMs));
     const e = this.ledger.get(key);
     if (e) return e.status === 'charged' ? 'charged' : 'declined';
+    if (this.inFlight.has(key)) return 'unknown'; // a repeat while the first is still in flight
     if (this.next === 'unknown') {
-      if (this.unknownLands) this.ledger.set(key, { status: 'charged', amount });
+      if (this.unknownLandsLate) this.inFlight.set(key, amount);
+      else if (this.unknownLands) this.ledger.set(key, { status: 'charged', amount });
       return 'unknown';
     }
     this.ledger.set(key, { status: this.next, amount });
     return this.next;
   }
+  /** the delayed success: every in-flight charge that was not cancelled lands now */
+  landLate() {
+    for (const [key, amount] of this.inFlight) if (!this.ledger.has(key)) this.ledger.set(key, { status: 'charged', amount });
+    this.inFlight.clear();
+  }
   async reconcile(key: string) {
     if (this.reconcileAnswer === 'unknown') return 'unknown' as const;
     const e = this.ledger.get(key);
     if (e?.status === 'charged') return 'charged' as const;
-    if (!e) this.ledger.set(key, { status: 'cancelled', amount: 0 });
+    if (!e) this.ledger.set(key, { status: 'cancelled', amount: 0 }); // tombstone: a late landing is now blocked
     return 'not_charged' as const;
   }
   charged() { return [...this.ledger.values()].filter((e) => e.status === 'charged'); }

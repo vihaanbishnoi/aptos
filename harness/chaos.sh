@@ -47,7 +47,7 @@ fi
 
 wait $LOAD && LOAD_OK=1 || LOAD_OK=0
 echo; echo "▶ invariants right after the run"
-$H src/check.ts || true
+$H src/check.ts && NOW_OK=1 || NOW_OK=0
 
 if [ -z "${SKIP_WAIT:-}" ]; then
   echo; echo "▶ waiting for every hold to expire or complete (panel: 'after 6 minutes, reserved stock is 0')"
@@ -55,4 +55,5 @@ if [ -z "${SKIP_WAIT:-}" ]; then
 else
   $H src/check.ts
 fi
-[ "$LOAD_OK" = 1 ] || { echo "load script reported replay differences"; exit 1; }
+[ "$NOW_OK" = 1 ] || { echo "invariants failed right after the run"; exit 1; }
+[ "$LOAD_OK" = 1 ] || { echo "load script failed: replay differences, new records on replay, or unanswered requests"; exit 1; }

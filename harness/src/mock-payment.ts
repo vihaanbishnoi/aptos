@@ -85,6 +85,14 @@ const server = http.createServer(async (req, res) => {
     return json(res, 200, { key, status: 'cancelled' });
   }
 
+  // harness self-test only: plant or remove a ledger entry, to prove the checker catches money errors
+  if (req.method === 'POST' && parts[0] === 'debug' && parts[1] === 'ledger') {
+    const { key, amount_minor, status, remove } = await readBody(req);
+    if (remove) ledger.delete(key);
+    else ledger.set(key, { key, amount_minor, status, attempts: 1, at: new Date().toISOString() });
+    return json(res, 200, { ok: true });
+  }
+
   if (req.method === 'GET' && parts[0] === 'charges' && parts[1]) {
     const e = ledger.get(decodeURIComponent(parts[1]));
     return e ? json(res, 200, e) : json(res, 404, { status: 'not_found' });

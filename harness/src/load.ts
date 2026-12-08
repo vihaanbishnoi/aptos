@@ -12,6 +12,7 @@
  *   tsx src/load.ts [--n 5000] [--concurrency 250] [--replay 500] [--targets http://localhost:3001,http://localhost:3002]
  */
 import { writeFileSync, mkdirSync } from 'node:fs';
+import pg from 'pg';
 import { rng, arg, percentile, c } from './util.js';
 
 const N = Number(arg('n', '5000'));
@@ -110,8 +111,16 @@ async function main() {
   console.log(`  checkout latency p50 ${percentile(co.map((x) => x.ms), 50).toFixed(0)} ms · p95 ${percentile(co.map((x) => x.ms), 95).toFixed(0)} ms · p99 ${percentile(co.map((x) => x.ms), 99).toFixed(0)} ms`);
   console.log(`  client retries (same key) after errors: ${calls.reduce((s, x) => s + x.retries, 0)}`);
 
-  // --- idempotent replay check
-  const replayable = calls.filter((x) => x.status > 0);
+  // requests that never got a real answer, even after 12 retries with failover
+  const unanswered = calls.filter((x) => x.status === 0 || x.status >= 500);
+  console.log(`  requests left without an answer after retries: ${unanswered.length}`);
+
+  // --- idempotent replay check: identical bodies AND no new records
+  const db = new pg.Client({ connectionString: process.env.DATABASE_URL ?? 'postgres://app:app@localhost:55432/inventory' });
+  await db.connect();
+  const counts = async () => (await db.query(
+    `SELECT (SELECT count(*) FROM orders)::int o, (SELECT count(*) FROM reservations)::int r`)).rows[0];
+  const replayable = calls.filter((x) => x.status > 0 && x.status < 500);
   // distinct keys: a seeded shuffle, then the first REPLAY
   const pool = [...replayable];
   for (let i = pool.length - 1; i > 0; i--) { const j = Math.floor(r() * (i + 1)); [pool[i], pool[j]] = [pool[j], pool[i]]; }
@@ -133,19 +142,24 @@ async function main() {
       }
     }
   };
+  const before = await counts();
   await Promise.all(sample.map(async (x, i) => {
     const res = await replay(x, i + 1);
     if (res.status === x.status && res.text === x.text) same++;
     else diffs.push({ key: x.key, first: [x.status, x.text.slice(0, 120)], replay: [res.status, res.text.slice(0, 120)] });
   }));
-  const ok = same === sample.length && co.length === N;
-  console.log(`  replayed ${sample.length} random keys on the other replica: ${ok ? c.green(`${same} identical ✓`) : c.red(`${sample.length - same} differ ✗`)}`);
+  const after = await counts(); await db.end();
+  const noNew = after.o === before.o && after.r === before.r;
+  const ok = same === sample.length && noNew && co.length === N && unanswered.length === 0;
+  console.log(`  replayed ${sample.length} random keys on the other replica: ${same === sample.length ? c.green(`${same} identical ✓`) : c.red(`${sample.length - same} differ ✗`)}`);
+  console.log(`  records created by the replays: ${noNew ? c.green('0 orders, 0 holds ✓') : c.red(`${after.o - before.o} orders, ${after.r - before.r} holds ✗`)}`);
   if (!ok) console.log(diffs.slice(0, 5));
 
   mkdirSync(new URL('../out/', import.meta.url), { recursive: true });
   writeFileSync(new URL(`../out/${RUN}.json`, import.meta.url), JSON.stringify({
     run: RUN, n: N, checkout_calls: co.length, abandoned: ABANDON, seconds: secs, reservations: by('/reservations'), checkout: by('/checkout'),
-    replay: { sampled: sample.length, identical: same },
+    replay: { sampled: sample.length, identical: same, new_orders: after.o - before.o, new_holds: after.r - before.r },
+    unanswered: unanswered.length,
     p95_ms: percentile(co.map((x) => x.ms), 95),
   }, null, 2));
   process.exit(ok ? 0 : 1);
