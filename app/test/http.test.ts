@@ -80,4 +80,14 @@ describe('HTTP: idempotency across replicas', () => {
     expect(why.greedy.nodes.sort()).toEqual(['S7', 'W1']);
     expect(why.beat_greedy).toBe(true);
   });
+
+  it('worked example, safety stock: S7 has 3 of A with safety 2, so a cart of 2 goes elsewhere and the API says why', async () => {
+    await a.query(`INSERT INTO stock (sku, node_id, initial, safety) VALUES ('A','S7',3,2)`);
+    const co = await post(r1, '/checkout', 'c3', { lines: [{ sku: 'A', qty: 2 }] });
+    expect(co.statusCode).toBe(201);
+    const why = (await r1.inject({ url: `/orders/${co.json().order_id}/allocation` })).json();
+    expect(why.chosen.map((c: any) => c.node)).toEqual(['W1']);
+    const s7 = why.nearest_rejected.find((n: any) => n.node === 'S7');
+    expect(s7).toMatchObject({ reason: 'safety_stock_reserved_for_stores', safety_blocked_skus: ['A'], sellable: { A: 1 }, safety_held: { A: 2 } });
+  });
 });

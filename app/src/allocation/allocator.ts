@@ -21,6 +21,8 @@ export interface Candidate {
   distKm: number;
   /** units sellable online = initial - reserved - sold - safety (only > 0 entries) */
   sellable: Record<string, number>;
+  /** units on the shelf that online orders may not use (safety stock); explanation only */
+  safetyHeld?: Record<string, number>;
 }
 export interface Assignment { sku: string; nodeId: string; qty: number }
 export interface Plan {

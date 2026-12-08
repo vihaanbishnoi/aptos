@@ -9,23 +9,28 @@ export type ReserveOutcome =
   | { ok: true; reservationId: string; expiresAt: string; amountMinor: number; result: AllocationResult; attempts: number }
   | { ok: false; code: 'OUT_OF_STOCK' | 'UNKNOWN_SKU'; detail: unknown };
 
-/** Read current sellable stock for the cart's SKUs (a snapshot: may be stale, never trusted for correctness). */
-export async function loadCandidates(tx: Tx, skus: string[], dest: Destination, excludeNodes = new Set<string>()): Promise<Candidate[]> {
+/**
+ * Read current stock on the shelf for the cart's SKUs (a snapshot: may be stale,
+ * never trusted for correctness). Only units above safety stock are offered to the
+ * allocator; the units safety stock holds back are kept for the explanation.
+ */
+export async function loadCandidates(tx: Tx, skus: string[], dest: Destination): Promise<Candidate[]> {
   const { rows } = await tx.query(
-    `SELECT s.node_id, n.x_km, n.y_km, s.sku, (s.initial - s.reserved - s.sold - s.safety) AS sellable
+    `SELECT s.node_id, n.x_km, n.y_km, s.sku, s.initial - s.reserved - s.sold AS on_shelf, s.safety
        FROM stock s JOIN nodes n ON n.id = s.node_id
-      WHERE s.sku = ANY($1) AND s.initial - s.reserved - s.sold - s.safety > 0`,
+      WHERE s.sku = ANY($1) AND s.initial - s.reserved - s.sold > 0`,
     [skus],
   );
   const byNode = new Map<string, Candidate>();
   for (const r of rows) {
-    if (excludeNodes.has(r.node_id)) continue;
     let c = byNode.get(r.node_id);
     if (!c) {
-      c = { nodeId: r.node_id, distKm: distanceKm({ x: r.x_km, y: r.y_km }, dest), sellable: {} };
+      c = { nodeId: r.node_id, distKm: distanceKm({ x: r.x_km, y: r.y_km }, dest), sellable: {}, safetyHeld: {} };
       byNode.set(r.node_id, c);
     }
-    c.sellable[r.sku] = Number(r.sellable);
+    const onShelf = Number(r.on_shelf), safety = Number(r.safety);
+    if (onShelf > safety) c.sellable[r.sku] = onShelf - safety;
+    if (safety > 0) c.safetyHeld![r.sku] = Math.min(safety, onShelf);
   }
   return [...byNode.values()];
 }
@@ -106,14 +111,24 @@ function explainDoc(result: AllocationResult, candidates: Candidate[], attempt: 
   const plan = result.plan!;
   const greedy = result.greedy;
   const used = new Set(plan.nodes);
+  const lines = new Map<string, number>();
+  for (const a of plan.assignments) lines.set(a.sku, (lines.get(a.sku) ?? 0) + a.qty);
+  // a node that would have covered a line if it could use its safety stock
+  const blockedBySafety = (c: Candidate) => [...lines].filter(([sku, q]) =>
+    (c.sellable[sku] ?? 0) < q && (c.sellable[sku] ?? 0) + (c.safetyHeld?.[sku] ?? 0) >= q).map(([sku]) => sku);
   const nearestRejected = [...candidates]
     .filter((c) => !used.has(c.nodeId))
     .sort((a, b) => a.distKm - b.distKm)
     .slice(0, 5)
-    .map((c) => ({
-      node: c.nodeId, km: c.distKm, sellable: c.sellable,
-      reason: greedy?.nodes.includes(c.nodeId) ? 'greedy_pick_would_split_shipment' : 'not_needed_for_min_shipments',
-    }));
+    .map((c) => {
+      const safety = blockedBySafety(c);
+      return {
+        node: c.nodeId, km: c.distKm, sellable: c.sellable, safety_held: c.safetyHeld,
+        reason: greedy?.nodes.includes(c.nodeId) ? 'greedy_pick_would_split_shipment'
+          : safety.length ? 'safety_stock_reserved_for_stores' : 'not_needed_for_min_shipments',
+        ...(safety.length ? { safety_blocked_skus: safety } : {}),
+      };
+    });
   return {
     chosen: plan.nodes.map((n) => {
       const c = candidates.find((x) => x.nodeId === n)!;
@@ -128,7 +143,7 @@ function explainDoc(result: AllocationResult, candidates: Candidate[], attempt: 
     search_expansions: result.expansions,
     search_stopped_by: result.stoppedBy,
     search_ms: Math.round(result.elapsedMs * 100) / 100,
-    candidates_considered: candidates.length,
+    candidates_considered: candidates.filter((c) => Object.keys(c.sellable).length > 0).length,
     replans: attempt - 1,
     nearest_rejected: nearestRejected,
   };
