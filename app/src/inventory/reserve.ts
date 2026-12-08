@@ -1,0 +1,133 @@
+import { randomUUID } from 'node:crypto';
+import type { Tx } from '../db.js';
+import { allocate, distanceKm, type Candidate, type Line, type AllocationResult } from '../allocation/allocator.js';
+import { config } from '../config.js';
+
+export interface Destination { x: number; y: number }
+
+export type ReserveOutcome =
+  | { ok: true; reservationId: string; expiresAt: string; amountMinor: number; result: AllocationResult; attempts: number }
+  | { ok: false; code: 'OUT_OF_STOCK' | 'UNKNOWN_SKU'; detail: unknown };
+
+/** Read current sellable stock for the cart's SKUs (a snapshot: may be stale, never trusted for correctness). */
+export async function loadCandidates(tx: Tx, skus: string[], dest: Destination, excludeNodes = new Set<string>()): Promise<Candidate[]> {
+  const { rows } = await tx.query(
+    `SELECT s.node_id, n.x_km, n.y_km, s.sku, (s.initial - s.reserved - s.sold - s.safety) AS sellable
+       FROM stock s JOIN nodes n ON n.id = s.node_id
+      WHERE s.sku = ANY($1) AND s.initial - s.reserved - s.sold - s.safety > 0`,
+    [skus],
+  );
+  const byNode = new Map<string, Candidate>();
+  for (const r of rows) {
+    if (excludeNodes.has(r.node_id)) continue;
+    let c = byNode.get(r.node_id);
+    if (!c) {
+      c = { nodeId: r.node_id, distKm: distanceKm({ x: r.x_km, y: r.y_km }, dest), sellable: {} };
+      byNode.set(r.node_id, c);
+    }
+    c.sellable[r.sku] = Number(r.sellable);
+  }
+  return [...byNode.values()];
+}
+
+/**
+ * Place a hold inside the caller's transaction.
+ * The plan comes from a snapshot; each unit is then taken with a guarded
+ * single-row UPDATE. If any row lost a race, roll back to the savepoint and
+ * re-plan with fresh numbers. The CHECK constraint is the last line of defence.
+ */
+export async function reserve(
+  tx: Tx, rawLines: Line[], dest: Destination, status: 'HELD' | 'CHECKOUT' = 'HELD',
+): Promise<ReserveOutcome> {
+  const lines = rawLines.map((l) => ({ sku: String(l.sku), qty: Math.trunc(l.qty) }));
+  const skus = [...new Set(lines.map((l) => l.sku))].sort();
+  const { rows: priceRows } = await tx.query('SELECT sku, price_minor FROM skus WHERE sku = ANY($1)', [skus]);
+  if (priceRows.length !== skus.length) {
+    const known = new Set(priceRows.map((r) => r.sku));
+    return { ok: false, code: 'UNKNOWN_SKU', detail: { skus: skus.filter((s) => !known.has(s)) } };
+  }
+  const price = new Map(priceRows.map((r) => [r.sku, Number(r.price_minor)]));
+  const amountMinor = lines.reduce((s, l) => s + l.qty * price.get(l.sku)!, 0);
+
+  let last: AllocationResult | null = null;
+  for (let attempt = 1; attempt <= config.reserveMaxAttempts; attempt++) {
+    const candidates = await loadCandidates(tx, skus, dest);
+    const result = allocate(lines, candidates, config.allocMaxExpansions);
+    last = result;
+    if (!result.feasible || !result.plan) {
+      return { ok: false, code: 'OUT_OF_STOCK', detail: { short_skus: result.shortSkus } };
+    }
+
+    // lock rows in a global order (sku, node) to avoid deadlocks
+    const assignments = [...result.plan.assignments].sort((a, b) =>
+      a.sku === b.sku ? (a.nodeId < b.nodeId ? -1 : 1) : a.sku < b.sku ? -1 : 1);
+
+    await tx.query('SAVEPOINT reserve_attempt');
+    let lost = false;
+    for (const a of assignments) {
+      const r = await tx.query(
+        `UPDATE stock SET reserved = reserved + $3
+          WHERE sku = $1 AND node_id = $2 AND initial - reserved - sold - safety >= $3`,
+        [a.sku, a.nodeId, a.qty],
+      );
+      if (r.rowCount !== 1) { lost = true; break; }
+    }
+    if (lost) { await tx.query('ROLLBACK TO SAVEPOINT reserve_attempt'); continue; }
+    await tx.query('RELEASE SAVEPOINT reserve_attempt');
+
+    const id = randomUUID();
+    const planDoc = explainDoc(result, candidates, attempt);
+    const { rows } = await tx.query(
+      `INSERT INTO reservations (id, status, dest_x, dest_y, amount_minor, plan, expires_at)
+       VALUES ($1,$2,$3,$4,$5,$6, now() + make_interval(secs => $7)) RETURNING expires_at`,
+      [id, status, dest.x, dest.y, amountMinor, planDoc, config.holdTtlSeconds],
+    );
+    for (const a of assignments) {
+      await tx.query('INSERT INTO reservation_lines (reservation_id, sku, node_id, qty) VALUES ($1,$2,$3,$4)',
+        [id, a.sku, a.nodeId, a.qty]);
+    }
+    return { ok: true, reservationId: id, expiresAt: rows[0].expires_at.toISOString(), amountMinor, result, attempts: attempt };
+  }
+  return { ok: false, code: 'OUT_OF_STOCK', detail: { reason: 'contention', short_skus: last?.shortSkus ?? [] } };
+}
+
+/** Return held units to available. Caller must hold the reservation row lock. */
+export async function releaseLines(tx: Tx, reservationId: string): Promise<void> {
+  const { rows } = await tx.query(
+    'SELECT sku, node_id, qty FROM reservation_lines WHERE reservation_id = $1 ORDER BY sku, node_id', [reservationId]);
+  for (const r of rows) {
+    await tx.query('UPDATE stock SET reserved = reserved - $3 WHERE sku = $1 AND node_id = $2',
+      [r.sku, r.node_id, r.qty]);
+  }
+}
+
+/** The "why this node" document stored with each hold. */
+function explainDoc(result: AllocationResult, candidates: Candidate[], attempt: number) {
+  const plan = result.plan!;
+  const greedy = result.greedy;
+  const used = new Set(plan.nodes);
+  const nearestRejected = [...candidates]
+    .filter((c) => !used.has(c.nodeId))
+    .sort((a, b) => a.distKm - b.distKm)
+    .slice(0, 5)
+    .map((c) => ({
+      node: c.nodeId, km: c.distKm, sellable: c.sellable,
+      reason: greedy?.nodes.includes(c.nodeId) ? 'greedy_pick_would_split_shipment' : 'not_needed_for_min_shipments',
+    }));
+  return {
+    chosen: plan.nodes.map((n) => {
+      const c = candidates.find((x) => x.nodeId === n)!;
+      const lines = plan.assignments.filter((a) => a.nodeId === n);
+      return { node: n, km: c.distKm, lines, reason: lines.length > 1 ? 'covers_multiple_lines' : 'only_or_nearest_cover' };
+    }),
+    shipments: plan.shipments,
+    total_km: plan.totalKm,
+    greedy: greedy ? { nodes: greedy.nodes, shipments: greedy.shipments, total_km: greedy.totalKm } : null,
+    beat_greedy: greedy ? greedy.shipments > plan.shipments || (greedy.shipments === plan.shipments && greedy.totalKm > plan.totalKm) : false,
+    optimal: result.optimal,
+    search_expansions: result.expansions,
+    candidates_considered: candidates.length,
+    replans: attempt - 1,
+    nearest_rejected: nearestRejected,
+  };
+}
