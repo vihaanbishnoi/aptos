@@ -55,7 +55,7 @@ Undo: confirming the hold (`HELD → CHECKOUT`, which stops expiry) is undone by
 | Cart abandoned | Each replica's sweeper (1 s) releases `HELD` holds past `expires_at` on the DB clock, under `SKIP LOCKED`. |
 | Payment declined | Release the hold, `PAYMENT_DECLINED`; stock returns to its prior level. |
 | Payment timeout or provider hang | `PAYMENT_UNKNOWN`, stock held. Reconcile cancels by key about 1 s later, with backoff while the provider is unreachable. **Trade-off:** a slow but healthy charge is cancelled and the sale lost, for a fast, definite answer. **No deadline:** releasing without an answer could sell paid-for units, so the backlog's age is in `/stats` and alerts after 120 s. |
-| `kill -9` mid-checkout | Renewals stop; about 5 s later (measured 4.3–5.2 s) another replica (or the restarted one) claims it with a new token and resumes. A re-sent charge is safe: idempotent on the order id. |
+| `kill -9` mid-checkout | Renewals stop; about 5 s later (measured 4.2–7.4 s) another replica (or the restarted one) claims it with a new token and resumes. A re-sent charge is safe: idempotent on the order id. |
 | `kill -9` mid-reservation | One transaction: it rolls back, nothing leaks. |
 | Huge cart | The allocator stops at 25 ms, so it cannot stall the event loop that renews leases. |
 

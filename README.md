@@ -83,6 +83,8 @@ docker compose run --rm harness npx tsx src/check.ts --wait 380 # wait until qui
 
 ### Results on this machine (MacBook, Docker Desktop)
 
+Run on the final app code (`app/` unchanged since `4ac88b2`): the recovery-time and 5,000-in-flight runs, the scale table, the crash-point table and the last hot-SKU column. Taken from earlier commits, which are in the history: the ten-run table (`fb4b97e`, before the allocator's one-pass setup), the 18.9 s figure and the first three hot-SKU columns. Absolute speed varies a lot between batches on this laptop, so compare figures within one table.
+
 **Ten chaos runs in a row** (`./harness/chaos-repeat.sh`, 5,000 shoppers each, 250 in flight):
 
 | Run | What failed | Checkouts in flight | Finished by the other replica | Client retries | Replays identical | Checkout p99 | Invariants |
@@ -106,8 +108,11 @@ docker compose run --rm harness npx tsx src/check.ts --wait 380 # wait until qui
   - The checker is itself tested: `check-selftest.ts` corrupts the records 10 ways and requires it to catch each.
 - **After run 10, with no API calls, reserved stock returned to 0** and no saga was left open.
 - **Checkout p99 during a kill** was 18.9 s with the original 15 s lease. It is now 1.8–6.7 s (median 2.9 s over the seven kill runs above) with a 4 s lease renewed every second, and with stock rows written last. The rest of the p99 is clients backing off before retrying on the other replica.
-- **Recovery time.** `check.ts` prints, for each saga the killed replica had started, how long after that replica's last recorded step the other one took over. On the final code, one `./harness/chaos.sh` run: 13 sagas, taken over 4.3–5.2 s later (median 4.9 s), which is the 4 s lease plus the 1 s recovery loop; 5,000 checkouts at 730 req/s, p50 223 ms, p95 598 ms, p99 1.86 s.
-- **All 5,000 checkouts in flight at once** (`CONCURRENCY=5000 ./harness/chaos.sh`): every invariant held, every request was answered and 500 / 500 replays were identical. It slows down rather than breaks: 389 req/s, p50 3.2 s, p95 5.5 s, p99 17.2 s. 115 sagas changed replica, 1.0–17.0 s after the first one's last recorded step (median 11.3 s). A gap under 3 s cannot come from a crash: lease renewals had fallen behind under the overload, a live owner's lease lapsed, and the new claim's token fenced the old owner out (see Known limits).
+- **Recovery time.** `check.ts` splits sagas that changed replica into those taken over after their replica stopped mid-saga (the kill) and those a reconciler picked up from `PAYMENT_UNKNOWN`, which any replica may do. For takeovers it reports the time from the dead replica's last step to the other's first. Final code, one `./harness/chaos.sh` run (kill with 121 checkouts in flight): 28 takeovers, 4.2–7.4 s (median 5.0 s), about the 4 s lease plus the 1 s recovery loop. The same run: 765 req/s, checkout p50 207 ms, p95 429 ms, p99 1.86 s, 0 requests unanswered, 500 / 500 replays identical, all invariants held, before and after every hold expired.
+- **All 5,000 checkouts in flight at once** (`CONCURRENCY=5000 ./harness/chaos.sh`, final code). It slows down rather than breaks:
+  - every invariant held, before and after every hold expired; 0 requests unanswered; 500 / 500 replays identical;
+  - 489 req/s, checkout p50 2.4 s, p95 4.7 s, p99 14.3 s;
+  - 84 takeovers at 4.3–12.6 s (median 9.3 s), plus 1 reconciler pickup. The extra delay is most likely queueing for the 60 database connections; it was not profiled.
 
 **Same load at retailer scale** (`./harness/scale.sh`, 3,000 shoppers, payment timeouts off). Only the size of the network and catalogue changes:
 
@@ -117,7 +122,7 @@ docker compose run --rm harness npx tsx src/check.ts --wait 380 # wait until qui
 | 250 shoppers in flight | 1,302 req/s · p50 243 ms · p95 579 ms · 1,461 confirmed | 713 req/s · p50 471 ms · p95 867 ms · 2,564 confirmed |
 | Per-cart stock read | | 0.43 ms (primary-key index scan; `scale.sh` prints the `EXPLAIN ANALYZE`) |
 
-- **Compare confirmed checkouts, not raw req/s.** On the small network stock runs out, and 43% of checkouts end in a cheap `409`, which flatters its req/s and latency. Counting confirmed checkouts per second of run, the large network is 19% slower at 50 in flight (308 vs 382) and 5% slower at 250 (337 vs 356), with 1,000,141 rows instead of 2,079. It also completed 76% more real checkouts, because nothing sold out.
+- **Compare confirmed checkouts, not raw req/s.** On the small network stock runs out, and 43% of checkouts end in a cheap `409`, which flatters its req/s and latency. The large network (1,000,141 rows instead of 2,079) costs more per checkout, by an amount these runs only bracket. Confirmed checkouts per second of run put it 19% slower at 50 in flight (308 vs 382) and 5% slower at 250 (337 vs 356); that understates the gap, because the small run's time includes its `409`s. The p50 ratio (about 2× at both levels) overstates it, because the small run's p50 includes them too. The large network also completed 76% more real checkouts, because nothing sold out.
 - **At 250 in flight both sizes queue** on this laptop's 60 database connections: p50 latency rises 6–7× while throughput stays flat. That is the point to add replicas, which share nothing.
 
 **Other checks:**
@@ -151,11 +156,11 @@ The aim was to make it fail. What it found was fixed, and each fix has a test th
 | Crash point | Times api1 died there | Checkouts fired | Unanswered | Replays identical | Invariants right after |
 |---|---|---|---|---|---|
 | `hold_uncommitted` | 3 | 1500 | 0 | 300 / 300 | all hold |
-| `order_created` | 3 | 1500 | 0 | 300 / 300 | all hold |
-| `before_charge` | 6 | 1500 | 0 | 300 / 300 | all hold |
-| `after_charge` | 4 | 1500 | 0 | 300 / 300 | all hold |
+| `order_created` | 2 | 1500 | 0 | 300 / 300 | all hold |
+| `before_charge` | 5 | 1500 | 0 | 300 / 300 | all hold |
+| `after_charge` | 6 | 1500 | 0 | 300 / 300 | all hold |
 | `after_unknown` | 2 | 1500 | 0 | 300 / 300 | all hold |
-| `after_paid` | 5 | 1500 | 0 | 300 / 300 | all hold |
+| `after_paid` | 3 | 1500 | 0 | 300 / 300 | all hold |
 | `release_uncommitted` | 2 | 1500 | 0 | 300 / 300 | all hold |
 
 - **Points:**
@@ -292,7 +297,6 @@ cd app && npm i && npm test && npm run dev
 - **Hot rows.** A SKU stocked at one node is one row, and every hold of it waits for that row's lock. Writing stock rows last shortened the wait, but under the 90% skew 44 of 60 connections still wait on the row; what is left is mostly the commit itself. Stocking the SKU at 8 nodes halves the waiters but does not remove them, because the allocator sends most carts to the same best-placed nodes. Sub-counters per row are the next step (below).
 - **Very large carts are not always solved optimally.** The search stops after 25 ms with its best plan (`optimal: false` in the explanation), and that plan can depend on machine speed. On the seeded network that happened to 12.5% of 20–50-line carts with 1–2 units a line; those plans are still never worse than either greedy plan, and the explanation says the search was cut short.
 - **The first request through nginx after a kill can get a `504`.** nginx re-resolves the dead container within about 5 s; until then a new connection to it can time out (1 s) instead of being refused, and the retry on the other replica can miss nginx's own deadline. A client that retries with the same idempotency key loses nothing and doubles nothing. The load harness calls the replicas directly, so its runs do not exercise this path; the dashboard does.
-- **Under heavy overload, lease renewals fall behind.** With 5,000 checkouts in flight, some sagas changed replica while their owner was still alive. The lease token fenced every stale writer (all invariants held), but each such handoff adds latency. Renewals wait for a connection from the same pool as requests (`app/src/checkout/saga.ts`); a dedicated connection for them is the likely fix, not yet tried.
 - **Idempotency keys are kept forever.** A real deployment would expire them after a retention window (for example 24 h).
 - **Distance is straight-line km on a grid,** not road distance or carrier cost.
 - **No auth, tax or multi-currency.**
