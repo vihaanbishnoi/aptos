@@ -4,6 +4,7 @@ import { config } from './config.js';
 import { releaseLines } from './inventory/reserve.js';
 import { drive, OPEN_STATES } from './checkout/saga.js';
 import type { PaymentProvider } from './payment/client.js';
+import { crashPoint } from './faults.js';
 
 /**
  * Expiry sweeper (runs on every replica). Releases HELD reservations past
@@ -22,6 +23,7 @@ export async function sweepExpired(db: Db, batch = 200): Promise<number> {
       if (locked.rowCount !== 1) return false;
       await releaseLines(tx, id);
       await tx.query(`UPDATE reservations SET status='EXPIRED', closed_at=now() WHERE id=$1`, [id]);
+      crashPoint('release_uncommitted');
       return true;
     });
     if (ok) released++;

@@ -8,6 +8,7 @@ import type { PaymentProvider } from './payment/client.js';
 import { config } from './config.js';
 import { shippingSavings } from './savings.js';
 import { unknownBacklog } from './workers.js';
+import { crashPoint } from './faults.js';
 
 const send = (reply: FastifyReply, r: StoredResponse) => reply.code(r.statusCode).send(r.body);
 
@@ -61,6 +62,7 @@ export function registerRoutes(app: FastifyInstance, db: Db, pay: PaymentProvide
             shipments: r.result.plan!.shipments, total_km: r.result.plan!.totalKm } }
         : { statusCode: r.code === 'OUT_OF_STOCK' ? 409 : 422, body: { error: r.code, detail: r.detail } };
       await complete(tx, 'reservations', key, res);
+      crashPoint('hold_uncommitted');
       return res;
     });
     if (out === 'wait') {

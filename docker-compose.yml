@@ -42,7 +42,8 @@ services:
   api1:
     <<: *api
     container_name: api1
-    environment: { <<: *api-env, REPLICA_ID: api1 }
+    # fault injection is off unless harness/crash-points.sh sets these (see app/src/faults.ts)
+    environment: { <<: *api-env, REPLICA_ID: api1, CRASH_POINTS: "${CRASH_POINTS:-}", CRASH_RATE: "${CRASH_RATE:-0}" }
     ports: ["3001:3000"]
 
   api2:

@@ -6,6 +6,7 @@ import { claim, complete, waitForResponse, hashRequest, type StoredResponse } fr
 import { reserve, releaseLines, type Destination } from '../inventory/reserve.js';
 import type { PaymentProvider } from '../payment/client.js';
 import type { Line } from '../allocation/allocator.js';
+import { crashPoint } from '../faults.js';
 
 export const ROUTE = 'checkout';
 
@@ -77,6 +78,7 @@ export async function checkout(db: Db, pay: PaymentProvider, key: string, body: 
   });
 
   if ('done' in first) return first.done!;
+  crashPoint('order_created');
   if ('orderId' in first) await drive(db, pay, first.orderId!, first.lease!);
   const res = await waitForResponse(db, ROUTE, key);
   return res ?? err(503, 'REQUEST_IN_PROGRESS', { retry_after_s: 1 });
@@ -124,6 +126,7 @@ async function failAndRelease(db: Db, id: string, from: OrderState, to: 'PAYMENT
     await releaseLines(tx, rows[0].reservation_id);
     await tx.query(`UPDATE reservations SET status='RELEASED', closed_at=now() WHERE id=$1`, [rows[0].reservation_id]);
     await respond(tx, id, 402);
+    crashPoint('release_uncommitted');
   });
 }
 
@@ -199,13 +202,16 @@ async function driveSteps(db: Db, pay: PaymentProvider, id: string, lease: Lease
 
       case 'PAYMENT_PENDING': {
         // Safe to (re)send after a crash: the provider is idempotent on the order id.
+        crashPoint('before_charge');
         const r = await pay.charge(id, Number(o.amount_minor));
+        crashPoint('after_charge');
         if (r === 'charged') { if (!(await transition(db, id, state, 'PAID', lease, 'charged'))) return; }
         else if (r === 'declined') { await failAndRelease(db, id, state, 'PAYMENT_DECLINED', lease, 'declined'); return; }
         else {
           await withTx(db, async (tx) => {
             if (await transition(tx, id, state, 'PAYMENT_UNKNOWN', lease, 'timeout')) await respond(tx, id, 202);
           });
+          crashPoint('after_unknown');
           await parkUnknown(db, id, lease, 0);
           return;
         }
@@ -222,6 +228,7 @@ async function driveSteps(db: Db, pay: PaymentProvider, id: string, lease: Lease
       }
 
       case 'PAID':
+        crashPoint('after_paid');
         await allocateAndConfirm(db, id, lease);
         break;
 
