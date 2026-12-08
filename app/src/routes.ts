@@ -6,6 +6,7 @@ import { reserve } from './inventory/reserve.js';
 import { checkout, orderView, type CheckoutBody } from './checkout/saga.js';
 import type { PaymentProvider } from './payment/client.js';
 import { config } from './config.js';
+import { shippingSavings } from './savings.js';
 
 const send = (reply: FastifyReply, r: StoredResponse) => reply.code(r.statusCode).send(r.body);
 
@@ -137,6 +138,8 @@ export function registerRoutes(app: FastifyInstance, db: Db, pay: PaymentProvide
             sum(greatest(s.initial - s.reserved - s.sold - s.safety,0))::int AS sellable,
             count(*) FILTER (WHERE s.initial > 0)::int AS nodes
        FROM skus k JOIN stock s ON s.sku=k.sku GROUP BY k.sku ORDER BY k.sku`)).rows);
+
+  app.get('/stats/savings', async () => shippingSavings(db, config.parcelCostMinor));
 
   app.get('/stats', async () => {
     const [orders, stock, holds, recent] = await Promise.all([

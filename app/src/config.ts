@@ -18,5 +18,7 @@ export const config = {
   allocMaxExpansions: num('ALLOC_MAX_EXPANSIONS', 20000),
   reserveMaxAttempts: num('RESERVE_MAX_ATTEMPTS', 4),
   idemWaitMs: num('IDEM_WAIT_MS', 30000),
+  /** assumed cost of one parcel, used only to put a price on parcels saved */
+  parcelCostMinor: num('PARCEL_COST_MINOR', 800),
   workersEnabled: (process.env.WORKERS ?? 'on') !== 'off',
 };
