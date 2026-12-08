@@ -9,6 +9,8 @@ This is a reservation, checkout and allocation engine for a flash sale on scarce
 
 **Read first:** [`docs/DESIGN.md`](docs/DESIGN.md). It covers the hard core, data model, consistency model, failure modes and what was left out.
 
+**To see it work in 5 minutes:** [`docs/WALKTHROUGH.md`](docs/WALKTHROUGH.md).
+
 ## Run it
 
 You only need Docker.

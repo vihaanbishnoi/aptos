@@ -1,0 +1,66 @@
+# A 5-minute walkthrough
+
+Each step shows one hard problem being handled live. You only need Docker and a browser.
+
+```bash
+docker compose up --build -d
+```
+
+Open http://localhost:8080 next to a terminal.
+
+## 1. Load, and a server killed mid-checkout
+
+```bash
+SKIP_WAIT=1 ./harness/chaos.sh
+```
+
+**Watch the dashboard while it runs:**
+- 5,000 shoppers hit both replicas.
+- When 120 orders exist, `api1` is killed with `kill -9`. Its badge in the top bar turns red, then green again when it restarts.
+
+**The script then prints:**
+- How many checkouts were in flight when the server died.
+- How many of those the surviving replica finished ("sagas finished by a different replica").
+- That 500 replayed idempotency keys gave byte-identical answers.
+- Every invariant, rechecked from the raw ledgers and the payment provider's ledger. It ends with `ALL INVARIANTS HOLD`.
+
+## 2. No oversell, at the level of a single unit
+
+- **Overview → "Every unit, accounted for":** `sold + held + available = initial`, live.
+- **The stock-integrity tile:** the same equation, recomputed from the hold and allocation ledgers every 3 seconds.
+- **Inventory:** filter to *Sold out online*. Those SKUs still show safety stock, because online orders can never take it.
+
+## 3. A payment that timed out
+
+- **Orders → Payment unknown, or Not charged:** open an order.
+- **The stepper** shows where the saga stopped.
+- **The activity list** shows which replica ran each step, and how the uncertain payment was settled with the provider:
+  - charged → continue to allocation,
+  - never arrived → release the stock.
+
+## 4. Which node ships, and why
+
+- **Overview → the map card:** the customer, the nodes chosen, and the extra node that "nearest node for each item" would have used. Click the order chips to flip through recent orders.
+- **"Shipping saved this sale":** parcels and estimated cost saved against that baseline, summed over every confirmed order.
+- **The benchmark on fixed carts:**
+
+  ```bash
+  docker compose run --rm harness npx tsx src/alloc-bench.ts
+  ```
+
+## 5. The tests behind it
+
+```bash
+docker compose run --rm tests
+```
+
+There are 23 tests:
+- Concurrent holds across two connection pools (two "replicas").
+- The last-unit race.
+- Declined, unknown-then-charged and unknown-then-not-charged payments.
+- Idempotent replays.
+- Crash recovery from every saga state.
+- Lease fencing.
+- A property test of the allocator against an exhaustive search.
+
+To understand *why* it is built this way, read [`DESIGN.md`](DESIGN.md).
